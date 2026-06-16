@@ -1,0 +1,115 @@
+/**
+ * 233乐园 IAA 广告服务封装
+ * 用于处理激励视频广告的查询、播放、回调
+ */
+
+// 广告类型常量
+var AD_TYPE = {
+  REWARD_VIDEO: 1 // 激励视频
+};
+
+// 广告状态常量
+var AD_STATUS = {
+  FAILED: -1,      // 广告播放失败
+  SUCCESS: 0,      // 广告播放成功
+  CLOSED: 1,       // 广告关闭
+  SKIPPED: 2,      // 广告跳过
+  CLICKED: 3,      // 广告点击
+  REWARDED: 4      // 获得激励奖励（关键状态）
+};
+
+/**
+ * 广告服务类
+ */
+var AdService = (function() {
+  var instance = null;
+
+  function AdServiceInstance() {
+    /**
+     * 检查广告SDK是否可用
+     */
+    this.isSDKReady = function() {
+      return typeof window.MetaH5Ad !== 'undefined';
+    };
+
+    /**
+     * 检查广告是否支持
+     * @param {number} adType 广告类型，默认为激励视频(1)
+     * @returns {Promise<boolean>} 是否支持
+     */
+    this.isAdSupported = function(adType) {
+      adType = adType || AD_TYPE.REWARD_VIDEO;
+      return new Promise(function(resolve) {
+        if (!window.MetaH5Ad) {
+          resolve(false);
+          return;
+        }
+        window.MetaH5Ad.isAdSupport(adType, function(result) {
+          resolve(result.code === 0 && result.data === 1);
+        });
+      });
+    };
+
+    /**
+     * 播放激励视频广告
+     * @param {function} callback 回调函数 (success: boolean, status: number)
+     */
+    this.showRewardVideoAd = function(callback) {
+      if (!window.MetaH5Ad) {
+        if (callback) callback(false, AD_STATUS.FAILED);
+        return;
+      }
+
+      window.MetaH5Ad.showAd(AD_TYPE.REWARD_VIDEO, function(result) {
+        if (result.code !== 0) {
+          if (callback) callback(false, AD_STATUS.FAILED);
+          return;
+        }
+        // 只有 status=4 才算获得奖励
+        var status = result.data && result.data.status ? result.data.status : AD_STATUS.FAILED;
+        var success = status === AD_STATUS.REWARDED;
+        if (callback) callback(success, status);
+      });
+    };
+
+    /**
+     * 播放多个激励视频广告（如购买道具需要看多次广告）
+     * @param {number} count 需要播放的广告数量
+     * @param {function} onComplete 完成回调 (completed: number)
+     */
+    this.playMultipleAds = function(count, onComplete) {
+      var completed = 0;
+
+      var playNext = function() {
+        if (completed >= count) {
+          if (onComplete) onComplete(completed);
+          return;
+        }
+
+        this.showRewardVideoAd(function(success) {
+          if (success) {
+            completed++;
+            playNext();
+          } else {
+            // 用户取消或失败，结束流程
+            if (onComplete) onComplete(completed);
+          }
+        });
+      }.bind(this);
+
+      playNext();
+    };
+  }
+
+  return {
+    getInstance: function() {
+      if (!instance) {
+        instance = new AdServiceInstance();
+      }
+      return instance;
+    }
+  };
+})();
+
+// 全局广告服务实例
+var adService = AdService.getInstance();

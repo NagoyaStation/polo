@@ -1,0 +1,1020 @@
+// 腾讯云 CloudBase 排行榜模块 - H5 直连版
+// TCB_CLOUD_STABILITY_BUILD_20260502_82
+// TCB_CLOUD_STABILITY_BUILD_20260502_82
+//
+// 核心机制：
+// 1. 匿名登录态持久化 - 首次登录后保存在设备上，复用登录态，不每次重新登录
+// 2. 玩家ID系统 - 本地生成唯一玩家ID（P123456ABCD格式），永久保存在localStorage
+// 3. 每天只能上传一次分数
+// 4. 排行榜每天9点更新 - 使用云函数生成的快照（leaderboardSnapshot）
+//
+// 注意：真正防作弊需要云函数校验；当前版本优先把 H5 跑通。
+
+var TCB_ENV_ID = 'vvclh-d3ga5az78fa36492c';
+var TCB_COLLECTION = 'leaderboard';           // 实时榜集合（用于上传分数）
+var TCB_SNAPSHOT_COLLECTION = 'leaderboardSnapshot'; // 快照集合（用于展示）
+var TCB_REGION = 'ap-shanghai';
+
+var TCB_UPLOAD_DATE_KEY = 'polo_rank_upload_date';
+var TCB_CACHE_TIME_KEY = 'polo_rank_cache_time';
+var TCB_CACHE_DATA_KEY = 'polo_rank_cache_data';
+var TCB_LOGIN_DEBUG_KEY = 'polo_tcb_last_error';
+var TCB_AUTH_MODE_KEY = 'polo_tcb_auth_mode';
+// v73：低端老安卓优先使用 session 登录态，不再复用 local 持久化 token，避免 REFRESH_TOKEN_DISABLED 卡死/闪退。
+var TCB_AUTH_PERSISTENCE = 'none';
+var TCB_HARD_RESET_KEY = 'polo_tcb_hard_reset_time';
+var TCB_CLOUD_DISABLED_KEY = 'polo_tcb_cloud_disabled_time';
+var TCB_UPLOAD_DISABLED_KEY = 'polo_tcb_upload_disabled_time';
+var TCB_PENDING_UPLOADS_KEY = 'polo_tcb_pending_score_uploads';
+var TCB_PENDING_UPLOAD_MAX = 5;
+var tcbPendingFlushInProgress = false;
+var tcbCloudDisabledInSession = false;
+var tcbUploadDisabledInSession = false;
+
+// 版本号检测（版本变化时强制清除缓存）
+var TCB_VERSION = '20260502_82';
+var TCB_VERSION_KEY = 'polo_tcb_version';
+
+// 排行榜上传防连点。部分低端机/旧 WebView 连点确认时会并发登录或并发写库，表现像闪退。
+var tcbUploadInProgress = false;
+var tcbMemoryUid = null;
+
+function isRankingUploadInProgress() {
+  return tcbUploadInProgress;
+}
+
+function tcbPad2(n) {
+  n = parseInt(n, 10);
+  return n < 10 ? '0' + n : '' + n;
+}
+
+function safeStorageGet(key) {
+  try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+
+function safeStorageSet(key, value) {
+  try { localStorage.setItem(key, value); return true; } catch (e) { return false; }
+}
+
+function safeStorageRemove(key) {
+  try { localStorage.removeItem(key); } catch (e) {}
+}
+
+
+function parseJsonSafe(text, fallback) {
+  try { return text ? JSON.parse(text) : fallback; } catch (e) { return fallback; }
+}
+
+function delay(ms) {
+  return new Promise(function(resolve) { setTimeout(resolve, ms || 0); });
+}
+
+function isTCBPermissionLikeError(e) {
+  var msg = formatTcbRawError(e).toLowerCase();
+  return msg.indexOf('permission') >= 0 || msg.indexOf('unauthorized') >= 0 || msg.indexOf('forbidden') >= 0 || msg.indexOf('权限') >= 0 || msg.indexOf('安全域名') >= 0 || msg.indexOf('来源') >= 0;
+}
+
+function isTCBTransientLikeError(e) {
+  if (!e) return true;
+  if (isTcbAuthExpiredError(e)) return true;
+  if (isTCBPermissionLikeError(e)) return false;
+  var msg = formatTcbRawError(e).toLowerCase();
+  return msg.indexOf('timeout') >= 0 || msg.indexOf('超时') >= 0 || msg.indexOf('network') >= 0 || msg.indexOf('request') >= 0 || msg.indexOf('fetch') >= 0 || msg.indexOf('xhr') >= 0 || msg.indexOf('网络') >= 0 || msg.indexOf('sdk') >= 0 || msg.indexOf('cloudbase') >= 0 || msg.indexOf('temporarily') >= 0 || msg.indexOf('临时') >= 0;
+}
+
+async function retryTCBOperation(label, attempts, fn) {
+  var lastErr = null;
+  var max = Math.max(1, attempts || 1);
+  for (var i = 0; i < max; i++) {
+    try {
+      return await fn(i);
+    } catch (e) {
+      lastErr = e;
+      saveTcbDebugError((label || '云端操作') + ' 第' + (i + 1) + '次失败', e);
+      if (i >= max - 1 || !isTCBTransientLikeError(e)) break;
+      resetTCBRuntime();
+      await delay(600 + i * 700);
+    }
+  }
+  throw lastErr || new Error((label || '云端操作') + '失败');
+}
+
+function getPendingRankingUploads() {
+  var list = parseJsonSafe(safeStorageGet(TCB_PENDING_UPLOADS_KEY), []);
+  return Array.isArray(list) ? list : [];
+}
+
+function savePendingRankingUploads(list) {
+  try {
+    safeStorageSet(TCB_PENDING_UPLOADS_KEY, JSON.stringify((list || []).slice(-TCB_PENDING_UPLOAD_MAX)));
+  } catch (e) {}
+}
+
+function enqueuePendingRankingUpload(payload, reason) {
+  if (!payload) return;
+  var list = getPendingRankingUploads();
+  payload.pendingReason = reason || payload.pendingReason || 'unknown';
+  payload.pendingAt = Date.now();
+  // 同一天同一用户只保留最新一次，避免重复补传。
+  var next = [];
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    if (!item) continue;
+    if (item.uid === payload.uid && item.dateKey === payload.dateKey) continue;
+    next.push(item);
+  }
+  next.push(payload);
+  savePendingRankingUploads(next);
+}
+
+async function flushPendingRankingUploads(silent) {
+  if (tcbPendingFlushInProgress) return false;
+  var list = getPendingRankingUploads();
+  if (!list.length) return true;
+  tcbPendingFlushInProgress = true;
+  var remaining = [];
+  var successCount = 0;
+  try {
+    for (var i = 0; i < list.length; i++) {
+      var payload = list[i];
+      try {
+        await performRankingUploadPayload(payload, true);
+        successCount++;
+      } catch (e) {
+        remaining.push(payload);
+        saveTcbDebugError('排行榜本地缓存补传失败', e);
+      }
+    }
+    savePendingRankingUploads(remaining);
+    if (!silent && successCount > 0 && typeof showToast === 'function') {
+      showToast('已补传本地缓存分数');
+    }
+    return remaining.length === 0;
+  } finally {
+    tcbPendingFlushInProgress = false;
+  }
+}
+
+// 检查版本号，清缓存时也包一层 try，避免个别 WebView localStorage 异常导致页面退出。
+(function checkVersion() {
+  var lastVersion = safeStorageGet(TCB_VERSION_KEY);
+  if (lastVersion !== TCB_VERSION) {
+    safeStorageRemove(TCB_CACHE_TIME_KEY);
+    safeStorageRemove(TCB_CACHE_DATA_KEY);
+    safeStorageSet(TCB_VERSION_KEY, TCB_VERSION);
+  }
+})();
+
+var tcbApp = null;
+var tcbDb = null;
+var tcbAuth = null;
+var tcbLoginPromise = null;
+var tcbReady = false;
+
+function getCloudbaseSDK() {
+  if (typeof cloudbase !== 'undefined') return cloudbase;
+  if (typeof tcb !== 'undefined') return tcb;
+  return null;
+}
+
+function isTcbAuthExpiredError(e) {
+  var msg = formatTcbRawError(e).toLowerCase();
+  return msg.indexOf('refresh_token_disabled') >= 0 ||
+    msg.indexOf('刷新access token失败') >= 0 ||
+    msg.indexOf('refresh token') >= 0 ||
+    msg.indexOf('access token') >= 0 ||
+    msg.indexOf('login state') >= 0 ||
+    msg.indexOf('auth') >= 0 && msg.indexOf('token') >= 0;
+}
+
+function getTCBUploadFailMessage(e) {
+  var raw = formatTcbRawError(e);
+  var msg = String(raw || '').toLowerCase();
+  var tip = '上传失败：云端连接异常';
+
+  if (isTcbAuthExpiredError(e)) {
+    tip = '上传失败：云端登录状态异常，请重进游戏后再试';
+  } else if (msg.indexOf('sdk') >= 0 || msg.indexOf('cloudbase') >= 0 && msg.indexOf('未加载') >= 0 || msg.indexOf('加载失败') >= 0) {
+    tip = '上传失败：云端SDK加载失败，请刷新游戏或联系作者';
+  } else if (msg.indexOf('匿名登录') >= 0 || msg.indexOf('signinanonymously') >= 0 || msg.indexOf('login') >= 0) {
+    tip = '上传失败：云端匿名登录失败';
+  } else if (msg.indexOf('timeout') >= 0 || msg.indexOf('超时') >= 0) {
+    if (msg.indexOf('匿名登录') >= 0) {
+      tip = '上传失败：云端登录超时';
+    } else if (msg.indexOf('查询个人记录') >= 0 || msg.indexOf('更新分数') >= 0 || msg.indexOf('新增分数') >= 0) {
+      tip = '上传失败：云端写入超时';
+    } else {
+      tip = '上传失败：网络超时';
+    }
+  } else if (msg.indexOf('permission') >= 0 || msg.indexOf('unauthorized') >= 0 || msg.indexOf('forbidden') >= 0 || msg.indexOf('权限') >= 0 || msg.indexOf('安全域名') >= 0 || msg.indexOf('来源') >= 0) {
+    tip = '上传失败：云端权限配置异常';
+  } else if (msg.indexOf('collection') >= 0 || msg.indexOf('database') >= 0 || msg.indexOf('db') >= 0 || msg.indexOf('leaderboard') >= 0 || msg.indexOf('集合') >= 0 || msg.indexOf('数据库') >= 0) {
+    tip = '上传失败：排行榜数据库异常';
+  } else if (msg.indexOf('network') >= 0 || msg.indexOf('request') >= 0 || msg.indexOf('fetch') >= 0 || msg.indexOf('xhr') >= 0 || msg.indexOf('网络') >= 0) {
+    tip = '上传失败：网络连接异常';
+  } else if (msg.indexOf('临时禁用') >= 0 || msg.indexOf('temporarily disabled') >= 0) {
+    tip = '上传失败：云端上传暂不可用，请重进游戏后再试';
+  }
+
+  try {
+    safeStorageSet('polo_tcb_last_upload_tip', tip);
+    safeStorageSet('polo_tcb_last_upload_raw', raw || '');
+  } catch (ignore) {}
+  return tip;
+}
+
+
+function isTCBCloudDisabled() {
+  return false;
+}
+
+function isPVPCloudTemporarilyDisabled() {
+  return false;
+}
+
+function isTCBUploadTemporarilyDisabled() {
+  if (tcbUploadDisabledInSession) return true;
+  var t = parseInt(safeStorageGet(TCB_UPLOAD_DISABLED_KEY) || '0', 10);
+  if (!isNaN(t) && t > 0 && Date.now() - t < 5 * 60 * 1000) return true;
+  return false;
+}
+
+function disableTCBUploadForAWhile(reason, e) {
+  tcbUploadDisabledInSession = true;
+  safeStorageSet(TCB_UPLOAD_DISABLED_KEY, String(Date.now()));
+  saveTcbDebugError(reason || '排行榜上传已临时禁用', e || new Error('Upload temporarily disabled'));
+}
+
+function disableTCBCloudForAWhile(reason, e) {
+  saveTcbDebugError(reason || 'CloudBase错误', e || new Error('CloudBase error'));
+}
+
+function requestTCBHardReset(reason, e, allowReload) {
+  saveTcbDebugError(reason || 'CloudBase登录态硬重置', e || new Error('CloudBase hard reset'));
+  clearTCBAuthStorage();
+  try { sessionStorage.clear(); } catch (ignoreSessionClear) {}
+  try {
+    var last = parseInt(safeStorageGet(TCB_HARD_RESET_KEY) || '0', 10);
+    if (!isNaN(last) && Date.now() - last < 60 * 1000) {
+      disableTCBCloudForAWhile('CloudBase登录态硬重置后仍失败', e);
+      return false;
+    }
+    safeStorageSet(TCB_HARD_RESET_KEY, String(Date.now()));
+  } catch (ignoreHardReset) {}
+  if (allowReload) {
+    if (typeof showToast === 'function') showToast('云端登录已重置，请重新点击上传');
+    setTimeout(function() { try { window.location.reload(); } catch (reloadErr) {} }, 700);
+  }
+  return true;
+}
+
+function formatTcbRawError(e) {
+  if (!e) return '';
+  var msg = '';
+  try {
+    msg = e.message || e.errMsg || e.errorMessage || e.toString && e.toString() || '';
+  } catch (ignore) {}
+  var code = '';
+  try { code = e.code || e.errCode || e.errorCode || ''; } catch (ignore2) {}
+  return (code ? code + ' ' : '') + msg;
+}
+
+function clearTCBAuthStorage() {
+  function clearOneStorage(store) {
+    if (!store) return;
+    var keys = [];
+    try {
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i);
+        if (!key) continue;
+        var lower = String(key).toLowerCase();
+        // 只清 CloudBase/TCB 登录态，不动玩家积分、角色、自制角色等游戏数据。
+        if (lower.indexOf('cloudbase') >= 0 ||
+            lower.indexOf('tcb') >= 0 ||
+            lower.indexOf('refresh_token') >= 0 ||
+            lower.indexOf('access_token') >= 0 ||
+            lower.indexOf('anonymous') >= 0 ||
+            lower.indexOf(TCB_ENV_ID.toLowerCase()) >= 0) {
+          keys.push(key);
+        }
+      }
+      for (var j = 0; j < keys.length; j++) store.removeItem(keys[j]);
+    } catch (e) {
+      console.warn('清理 CloudBase 登录缓存失败:', e);
+    }
+  }
+  clearOneStorage(window.localStorage);
+  clearOneStorage(window.sessionStorage);
+}
+
+
+function clearTCBIndexedDB() {
+  return new Promise(function(resolve) {
+    var done = false;
+    function finish() {
+      if (done) return;
+      done = true;
+      resolve(true);
+    }
+    setTimeout(finish, 1200);
+    try {
+      if (!window.indexedDB) { finish(); return; }
+
+      function tryDelete(name) {
+        try {
+          var req = window.indexedDB.deleteDatabase(name);
+          req.onsuccess = function() {};
+          req.onerror = function() {};
+          req.onblocked = function() {};
+        } catch (e) {}
+      }
+
+      // 部分 SDK 会把匿名登录态放到 IndexedDB。Android 8 不一定支持 indexedDB.databases()，所以先删常见库名。
+      var names = [
+        'cloudbase', 'CloudBase', 'tcb', 'TCB',
+        'cloudbase_' + TCB_ENV_ID,
+        'tcb_' + TCB_ENV_ID,
+        TCB_ENV_ID
+      ];
+      for (var i = 0; i < names.length; i++) tryDelete(names[i]);
+
+      if (window.indexedDB.databases) {
+        window.indexedDB.databases().then(function(dbs) {
+          try {
+            for (var j = 0; dbs && j < dbs.length; j++) {
+              var n = dbs[j] && dbs[j].name;
+              if (!n) continue;
+              var lower = String(n).toLowerCase();
+              if (lower.indexOf('cloudbase') >= 0 || lower.indexOf('tcb') >= 0 || lower.indexOf(TCB_ENV_ID.toLowerCase()) >= 0) {
+                tryDelete(n);
+              }
+            }
+          } catch (e2) {}
+          finish();
+        }).catch(function() { finish(); });
+      } else {
+        finish();
+      }
+    } catch (e) {
+      finish();
+    }
+  });
+}
+
+function createTCBAuth(app) {
+  // 新版 CloudBase 接收 persistence，旧版可能接收 persist；都传，失败则逐级降级。
+  try {
+    return app.auth({ persistence: TCB_AUTH_PERSISTENCE, persist: TCB_AUTH_PERSISTENCE });
+  } catch (e1) {
+    try { return app.auth({ persistence: 'none', persist: 'none' }); } catch (e2) {}
+    return app.auth();
+  }
+}
+
+function resetTCBRuntime() {
+  tcbReady = false;
+  tcbDb = null;
+  tcbAuth = null;
+  tcbApp = null;
+  tcbLoginPromise = null;
+}
+
+async function forceReloginTCB() {
+  try {
+    if (tcbAuth && typeof tcbAuth.signOut === 'function') {
+      await withTimeout(tcbAuth.signOut(), 5000, '退出旧登录态');
+    }
+  } catch (e) {
+    console.warn('CloudBase signOut 失败，继续清理登录缓存:', e);
+  }
+  resetTCBRuntime();
+  clearTCBAuthStorage();
+  await clearTCBIndexedDB();
+  await initTCB(true);
+  return true;
+}
+
+async function runWithTCBAuthRetry(action, label) {
+  if (isTCBCloudDisabled()) throw new Error('CloudBase云端已临时禁用');
+  try {
+    return await action(false);
+  } catch (e) {
+    if (!isTcbAuthExpiredError(e)) throw e;
+    saveTcbDebugError((label || 'CloudBase操作') + ' 登录态失效，准备重登', e);
+    try {
+      await forceReloginTCB();
+      return await action(true);
+    } catch (e2) {
+      if (isTcbAuthExpiredError(e2)) disableTCBCloudForAWhile((label || 'CloudBase操作') + ' 登录态重登失败', e2);
+      throw e2;
+    }
+  }
+}
+
+// CloudBase SDK 兜底加载。
+// 部分 233 / 老安卓 WebView 会出现本地 cloudbase.full.js 偶发未执行或被旧缓存替换，
+// 这里在初始化前再检查一次；本地没有全局对象时，动态加载腾讯官方 CDN 版本。
+var tcbSdkLoadPromise = null;
+function ensureCloudbaseSDKLoaded() {
+  if (getCloudbaseSDK()) return Promise.resolve(true);
+  if (tcbSdkLoadPromise) return tcbSdkLoadPromise;
+
+  function loadScriptOnce(id, src) {
+    return new Promise(function(resolve, reject) {
+      try {
+        var old = document.getElementById(id);
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        var script = document.createElement('script');
+        script.id = id;
+        script.src = src;
+        script.async = true;
+        script.onload = function() { resolve(true); };
+        script.onerror = function() { reject(new Error('加载失败: ' + src)); };
+        document.head.appendChild(script);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  tcbSdkLoadPromise = new Promise(function(resolve, reject) {
+    (async function() {
+      try {
+        // 先重新拉本地 SDK，带时间戳绕过低端机/平台旧缓存。
+        await loadScriptOnce('tcb-sdk-local-retry', 'js/libs/cloudbase.full.js?t=' + Date.now());
+        if (getCloudbaseSDK()) { resolve(true); return; }
+      } catch (localErr) {
+        console.warn('CloudBase 本地 SDK 重载失败，尝试 CDN:', localErr);
+      }
+
+      try {
+        await loadScriptOnce('tcb-sdk-fallback', 'https://imgcache.qq.com/qcloud/tcbjs/1.3.5/tcb.js');
+        if (getCloudbaseSDK()) { resolve(true); return; }
+        reject(new Error('CloudBase SDK 加载后仍未注册全局对象'));
+      } catch (cdnErr) {
+        reject(new Error('CloudBase SDK 本地和 CDN 都加载失败'));
+      }
+    })();
+  }).catch(function(e) {
+    tcbSdkLoadPromise = null;
+    throw e;
+  });
+
+  return tcbSdkLoadPromise;
+}
+
+function saveTcbDebugError(step, e) {
+  var msg = '[' + step + '] ' + (e && (e.message || e.errMsg || e.toString()) || '未知错误');
+  console.error(msg, e);
+  safeStorageSet(TCB_LOGIN_DEBUG_KEY, msg);
+}
+
+function withTimeout(promise, ms, step) {
+  return Promise.race([
+    promise,
+    new Promise(function(_, reject) {
+      setTimeout(function() {
+        reject(new Error(step + '超时，请检查网络、匿名登录、安全域名/来源配置'));
+      }, ms);
+    })
+  ]);
+}
+
+async function initTCB(forceRelogin) {
+  if (isTCBCloudDisabled() && !forceRelogin) throw new Error('CloudBase云端已临时禁用');
+  if (tcbReady && tcbDb && !forceRelogin) return true;
+  if (tcbLoginPromise && !forceRelogin) return tcbLoginPromise;
+  if (forceRelogin) {
+    resetTCBRuntime();
+    clearTCBAuthStorage();
+  }
+
+  tcbLoginPromise = (async function() {
+    try {
+      await ensureCloudbaseSDKLoaded();
+      var sdk = getCloudbaseSDK();
+      if (!sdk) throw new Error('CloudBase SDK 未加载，请检查 cloudbase.full.js 是否能访问');
+
+      // v77：不要每次初始化都清 IndexedDB，低端机上这个动作也可能卡顿。
+      // 只有 forceRelogin / hard reset 时才清理旧登录态。
+      if (forceRelogin) {
+        clearTCBAuthStorage();
+        await clearTCBIndexedDB();
+      }
+
+      tcbApp = sdk.init({ env: TCB_ENV_ID, region: TCB_REGION });
+      tcbAuth = createTCBAuth(tcbApp);
+      safeStorageSet(TCB_AUTH_MODE_KEY, TCB_AUTH_PERSISTENCE);
+
+      try {
+        await withTimeout(tcbAuth.signInAnonymously(), 10000, '匿名登录');
+      } catch (loginErr) {
+        if (isTcbAuthExpiredError(loginErr)) {
+          saveTcbDebugError('匿名登录遇到旧token失效，清理后重试', loginErr);
+          clearTCBAuthStorage();
+          await clearTCBIndexedDB();
+          resetTCBRuntime();
+          tcbApp = sdk.init({ env: TCB_ENV_ID, region: TCB_REGION });
+          tcbAuth = createTCBAuth(tcbApp);
+          await withTimeout(tcbAuth.signInAnonymously(), 12000, '匿名登录重试');
+        } else {
+          throw loginErr;
+        }
+      }
+
+      if (typeof tcbApp.database !== 'function') {
+        throw new Error('当前 SDK 不包含数据库模块，请确认使用 cloudbase.full.js');
+      }
+
+      tcbDb = tcbApp.database();
+      tcbReady = true;
+      return true;
+    } catch (e) {
+      resetTCBRuntime();
+      saveTcbDebugError('CloudBase 初始化/登录失败', e);
+      throw e;
+    }
+  })();
+
+  return tcbLoginPromise;
+}
+
+function needUpdateCache() {
+  var now = new Date();
+  var today9am = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 0, 0, 0);
+  var cacheTimeStr = safeStorageGet(TCB_CACHE_TIME_KEY);
+  if (!cacheTimeStr) return true;
+  var cacheTime = new Date(parseInt(cacheTimeStr));
+  if (now >= today9am) return cacheTime < today9am;
+  var yesterday9am = new Date(today9am.getTime() - 24 * 60 * 60 * 1000);
+  return cacheTime < yesterday9am;
+}
+
+function saveRankingCache(data) {
+  try {
+    safeStorageSet(TCB_CACHE_TIME_KEY, Date.now().toString());
+    safeStorageSet(TCB_CACHE_DATA_KEY, JSON.stringify(data || []));
+  } catch (e) {
+    console.warn('排行榜缓存保存失败:', e);
+  }
+}
+
+function getRankingCache() {
+  try {
+    var data = safeStorageGet(TCB_CACHE_DATA_KEY);
+    return data ? JSON.parse(data) : null;
+  } catch (e) {
+    console.warn('读取缓存失败:', e);
+    return null;
+  }
+}
+
+function getTodayKey() {
+  var d = new Date();
+  return d.getFullYear() + '-' + tcbPad2(d.getMonth() + 1) + '-' + tcbPad2(d.getDate());
+}
+
+function hasUploadedToday() {
+  return safeStorageGet(TCB_UPLOAD_DATE_KEY) === getTodayKey();
+}
+
+function markUploadedToday() {
+  safeStorageSet(TCB_UPLOAD_DATE_KEY, getTodayKey());
+}
+
+function normalizeScore(score) {
+  var n = parseInt(score, 10);
+  if (isNaN(n)) return 0;
+  // 排位积分下限统一为 -100，修正历史异常低分，避免云端拒绝。
+  return Math.max(-100, Math.min(n, 999999));
+}
+
+function getSafePVPCloudScore(value) {
+  return normalizeScore(typeof value === 'undefined' ? (typeof rankScore !== 'undefined' ? rankScore : 0) : value);
+}
+
+function cleanName(name) {
+  name = (name || '匿名玩家').toString().trim();
+  if (name.length > 8) name = name.slice(0, 8);
+  return name || '匿名玩家';
+}
+
+// ===== 快照文档ID计算（UTC+8 时区）=====
+// 根据当前时间判断读取哪个日期的快照：
+// >= 09:00 → 读取今天的快照
+// < 09:00 → 读取昨天的快照
+function getSnapshotDocId() {
+  // 使用 UTC+8 时区计算
+  var now = new Date();
+  var utcTime = now.getTime() + now.getTimezoneOffset() * 60000; // 转换为UTC
+  var beijingTime = new Date(utcTime + 8 * 3600000); // UTC+8
+
+  var year = beijingTime.getFullYear();
+  var month = beijingTime.getMonth();
+  var day = beijingTime.getDate();
+  var hour = beijingTime.getHours();
+
+  // 北京时间9点为分界点
+  var targetDate;
+  if (hour >= 9) {
+    // 已过9点，读取今天的快照
+    targetDate = beijingTime;
+  } else {
+    // 还没过9点，读取昨天的快照
+    targetDate = new Date(utcTime + 8 * 3600000 - 24 * 3600000);
+  }
+
+  var targetYear = targetDate.getFullYear();
+  var targetMonth = tcbPad2(targetDate.getMonth() + 1);
+  var targetDay = tcbPad2(targetDate.getDate());
+
+  return 'daily_9am_' + targetYear + '-' + targetMonth + '-' + targetDay;
+}
+
+async function fetchRankingFromCloud(forceRelogin) {
+  try {
+    return await runWithTCBAuthRetry(async function(retried) {
+      await initTCB(forceRelogin || retried);
+
+      // 1. 尝试读取快照集合
+      var snapshotDocId = getSnapshotDocId();
+
+      try {
+        var snapshotResult = await withTimeout(
+          tcbDb.collection(TCB_SNAPSHOT_COLLECTION).doc(snapshotDocId).get(),
+          10000,
+          '查询快照'
+        );
+
+        // CloudBase Web SDK 返回格式：res.data 可能是数组或对象
+        var snapshot = Array.isArray(snapshotResult.data) ? snapshotResult.data[0] : snapshotResult.data;
+
+        if (snapshot && snapshot.list) {
+          return snapshot.list;
+        }
+      } catch (snapshotErr) {
+        if (isTcbAuthExpiredError(snapshotErr)) throw snapshotErr;
+        // 文档不存在会抛出错误，继续fallback
+      }
+
+      // 2. 快照不存在，fallback读取实时榜
+      var result = await withTimeout(
+        tcbDb.collection(TCB_COLLECTION).orderBy('score', 'desc').limit(100).get(),
+        15000,
+        '查询实时排行榜'
+      );
+      return (result && result.data) ? result.data : [];
+    }, '获取排行榜');
+  } catch (e) {
+    saveTcbDebugError('获取排行榜失败', e);
+    return null;
+  }
+}
+
+
+function buildRankingUploadPayload() {
+  return {
+    uid: getOrCreateUID(),
+    name: cleanName(playerName),
+    score: normalizeScore(rankScore),
+    createTime: Date.now(),
+    updateTime: Date.now(),
+    dateKey: getTodayKey(),
+    clientBuild: TCB_VERSION
+  };
+}
+
+async function performRankingUploadPayload(payload, fromPending) {
+  if (!payload) throw new Error('排行榜上传数据为空');
+  return await retryTCBOperation(fromPending ? '排行榜缓存补传' : '排行榜分数上传', fromPending ? 2 : 3, async function(attemptIndex) {
+    return await runWithTCBAuthRetry(async function(retried) {
+      await initTCB(retried || attemptIndex > 0);
+      var uid = payload.uid || getOrCreateUID();
+      var safeName = cleanName(payload.name || playerName);
+      var safeScore = normalizeScore(payload.score);
+      var now = Date.now();
+      var createTime = payload.createTime || now;
+
+      var queryResult = await withTimeout(
+        tcbDb.collection(TCB_COLLECTION).where({ uid: uid }).limit(1).get(),
+        15000,
+        '查询个人记录'
+      );
+
+      if (queryResult.data && queryResult.data.length > 0) {
+        var docId = queryResult.data[0]._id;
+        await withTimeout(
+          tcbDb.collection(TCB_COLLECTION).doc(docId).update({ name: safeName, score: safeScore, updateTime: now, lastClientBuild: TCB_VERSION }),
+          15000,
+          '更新分数'
+        );
+      } else {
+        await withTimeout(
+          tcbDb.collection(TCB_COLLECTION).add({ uid: uid, name: safeName, score: safeScore, createTime: createTime, updateTime: now, lastClientBuild: TCB_VERSION }),
+          15000,
+          '新增分数'
+        );
+      }
+      return true;
+    }, fromPending ? '补传分数' : '上传分数');
+  });
+}
+
+async function uploadScoreToCloud() {
+  if (tcbUploadInProgress) {
+    showToast('正在上传，请稍候');
+    return false;
+  }
+  if (!hasPlayerName()) {
+    showToast('请先设置玩家昵称');
+    var rankingModal = document.getElementById('ranking-modal');
+    if (rankingModal) rankingModal.classList.remove('show');
+    var nameModal = document.getElementById('player-name-modal');
+    if (nameModal) nameModal.classList.add('show');
+    return false;
+  }
+  if (hasUploadedToday()) {
+    // 有历史待补传时，顺手静默补传一次。
+    flushPendingRankingUploads(true);
+    showToast('今天已上传过分数，明天再来');
+    return false;
+  }
+
+  tcbUploadInProgress = true;
+  var payload = buildRankingUploadPayload();
+  try {
+    await flushPendingRankingUploads(true);
+    await performRankingUploadPayload(payload, false);
+    markUploadedToday();
+    safeStorageRemove(TCB_CACHE_TIME_KEY);
+    showToast('分数上传成功！明天9点后生效');
+    if (typeof updateRankingPlayerInfo === 'function') updateRankingPlayerInfo();
+    return true;
+  } catch (e) {
+    saveTcbDebugError('上传分数失败，已进入本地补传队列', e);
+    enqueuePendingRankingUpload(payload, formatTcbRawError(e));
+    // 避免玩家因为一次云端抖动反复点击导致并发写库；后续会自动补传。
+    markUploadedToday();
+    if (isTcbAuthExpiredError(e)) {
+      disableTCBUploadForAWhile('上传分数遇到登录态失效，已加入补传队列', e);
+    }
+    var tip = getTCBUploadFailMessage(e).replace('上传失败：', '云端暂不可用：');
+    showToast(tip + '，分数已保存本地，后续自动补传');
+    if (typeof updateRankingPlayerInfo === 'function') updateRankingPlayerInfo();
+    return false;
+  } finally {
+    tcbUploadInProgress = false;
+  }
+}
+
+async function getRankingList(forceRefresh) {
+  flushPendingRankingUploads(true);
+  if (forceRefresh || needUpdateCache()) {
+    var cloudData = await fetchRankingFromCloud(false);
+    if (cloudData) {
+      saveRankingCache(cloudData);
+      return cloudData;
+    }
+    var oldCache = getRankingCache();
+    if (oldCache) {
+      showToast('网络异常，显示缓存数据');
+      return oldCache;
+    }
+    return [];
+  }
+  return getRankingCache() || [];
+}
+
+async function syncRankingData(forceRefresh) {
+  var data = await getRankingList(forceRefresh);
+  var currentUid = getOrCreateUID();
+  rankingData = data.map(function(item) {
+    // 优先级：nickname > name > '匿名玩家'
+    var playerName = item.nickname || item.name || '匿名玩家';
+    
+    // 优先级：uid > _openid > userId
+    var itemId = item.uid || item._openid || item.userId;
+    
+    return {
+      name: cleanName(playerName),
+      score: normalizeScore(item.score),
+      isPlayer: itemId === currentUid
+    };
+  });
+  rankingData.sort(function(a, b) { return b.score - a.score; });
+  return rankingData;
+}
+
+
+
+// ===== PVP 云函数接口 =====
+function normalizePVPCloudResult(res) {
+  if (!res) return {};
+  if (res.result) return res.result;
+  if (res.data) return res.data;
+  return res;
+}
+
+function formatCloudError(e) {
+  if (!e) return '未知错误';
+  var msg = e.message || e.errMsg || e.errorMessage || e.toString && e.toString() || '未知错误';
+  var code = e.code || e.errCode || e.errorCode || '';
+  if (code) msg = '[' + code + '] ' + msg;
+  return String(msg);
+}
+
+function getPVPCloudFailUserMessage(e) {
+  var raw = (typeof formatCloudError === 'function') ? formatCloudError(e) : (e && (e.message || e.errMsg) || '未知错误');
+  var msg = String(raw || '').toLowerCase();
+  if (msg.indexOf('cloudbase') >= 0 && (msg.indexOf('未加载') >= 0 || msg.indexOf('加载失败') >= 0 || msg.indexOf('sdk') >= 0)) {
+    return '云端SDK加载失败，已改用本地镜像';
+  }
+  if (msg.indexOf('refresh_token_disabled') >= 0 || msg.indexOf('登录态') >= 0 || msg.indexOf('login') >= 0 || msg.indexOf('anonymous') >= 0 || msg.indexOf('匿名登录') >= 0) {
+    return '云端登录状态异常，已改用本地镜像';
+  }
+  if (msg.indexOf('timeout') >= 0 || msg.indexOf('超时') >= 0) {
+    return '云端连接超时，已改用本地镜像';
+  }
+  if (msg.indexOf('permission') >= 0 || msg.indexOf('unauthorized') >= 0 || msg.indexOf('forbidden') >= 0 || msg.indexOf('权限') >= 0 || msg.indexOf('安全域名') >= 0) {
+    return '云端权限/域名配置异常，已改用本地镜像';
+  }
+  if (msg.indexOf('network') >= 0 || msg.indexOf('request') >= 0 || msg.indexOf('fetch') >= 0 || msg.indexOf('xhr') >= 0 || msg.indexOf('网络') >= 0) {
+    return '网络连接异常，已改用本地镜像';
+  }
+  return '云端阵容同步失败，已改用本地镜像';
+}
+
+
+function getPoloRankingUID() {
+  // PVP 必须复用排行榜上传分数时生成的玩家ID。
+  // 该 ID 存在 localStorage: polo_player_id，不再为 PVP 生成第二套身份。
+  return getOrCreateUID();
+}
+
+async function callPVPCloudFunction(functionName, data, timeoutMs) {
+  return await retryTCBOperation('PVP云函数 ' + functionName, 2, async function(attemptIndex) {
+    return await runWithTCBAuthRetry(async function(retried) {
+      await initTCB(retried || attemptIndex > 0);
+      if (!tcbApp || typeof tcbApp.callFunction !== 'function') {
+        throw new Error('CloudBase 云函数模块不可用，请检查 cloudbase.full.js');
+      }
+      var payload = {};
+      var source = data || {};
+      for (var k in source) {
+        if (Object.prototype.hasOwnProperty.call(source, k)) payload[k] = source[k];
+      }
+      var uid = getPoloRankingUID();
+      payload.uid = uid;
+      payload.playerId = payload.playerId || uid;
+      payload.rankingUid = payload.rankingUid || uid;
+      if (!payload.nickname) payload.nickname = cleanName(playerName || '匿名玩家');
+      try {
+        var res = await withTimeout(
+          tcbApp.callFunction({ name: functionName, data: payload }),
+          timeoutMs || 15000,
+          functionName
+        );
+        return normalizePVPCloudResult(res);
+      } catch (e) {
+        saveTcbDebugError('PVP云函数 ' + functionName + ' 调用失败，uid=' + uid, e);
+        throw new Error(functionName + ' 调用失败：' + formatCloudError(e));
+      }
+    }, 'PVP云函数 ' + functionName);
+  });
+}
+
+function normalizePVPLineupForCloud(snapshot) {
+  var list = [];
+  if (!snapshot || !snapshot.team) return list;
+  for (var i = 0; i < snapshot.team.length && list.length < 5; i++) {
+    var item = snapshot.team[i] || {};
+    var id = item.typeId || item.id || item.characterId;
+    if (!id) continue;
+    list.push({
+      id: String(id),
+      x: Math.max(0, Math.min(1280, Number(item.x) || 0)),
+      y: Math.max(0, Math.min(720, Number(item.y) || 0))
+    });
+  }
+  return list;
+}
+
+async function pvpCloudUpdateProfile(snapshot, matchState) {
+  var safeRating = getSafePVPCloudScore();
+  var state = matchState || 'confirmed';
+  var data = await callPVPCloudFunction('pvpUpdateProfile', {
+    nickname: cleanName(playerName || '匿名玩家'),
+    rating: safeRating,
+    rankScore: safeRating,
+    score: safeRating,
+    pvpScore: safeRating,
+    matchState: state,
+    pvpMatchState: state,
+    isMatching: state === 'matching',
+    matching: state === 'matching',
+    lineup: normalizePVPLineupForCloud(snapshot)
+  }, 15000);
+  if (!data || data.success === false) throw new Error((data && data.message) || 'PVP阵容上传失败');
+  return data;
+}
+
+async function pvpCloudHeartbeat(matchState) {
+  var safeRating = getSafePVPCloudScore();
+  var state = matchState || 'idle';
+  var data = await callPVPCloudFunction('pvpHeartbeat', {
+    nickname: cleanName(playerName || '匿名玩家'),
+    rating: safeRating,
+    rankScore: safeRating,
+    score: safeRating,
+    pvpScore: safeRating,
+    matchState: state,
+    pvpMatchState: state,
+    isMatching: state === 'matching',
+    matching: state === 'matching'
+  }, 10000);
+  if (!data || data.success === false) throw new Error((data && data.message) || 'PVP心跳失败');
+  return data;
+}
+
+async function pvpCloudMatchOpponent(phase, rating, excludeOpponentIds) {
+  var safeRating = getSafePVPCloudScore(rating);
+  var payload = {
+    phase: phase || 'active',
+    rating: safeRating,
+    rankScore: safeRating,
+    score: safeRating,
+    pvpScore: safeRating,
+    requireMatching: true,
+    onlyMatching: phase === 'active',
+    matchState: 'matching',
+    pvpMatchState: 'matching',
+    isMatching: true,
+    matching: true
+  };
+  if (Array.isArray(excludeOpponentIds) && excludeOpponentIds.length) {
+    payload.excludeOpponentIds = excludeOpponentIds.slice(0, 10);
+  }
+  var data = await callPVPCloudFunction('pvpMatchOpponent', payload, 15000);
+  if (!data || data.success === false) throw new Error((data && data.message) || 'PVP匹配失败');
+  return data;
+}
+
+async function pvpCloudCancelMatch() {
+  // 可选云函数：返回首页/退出匹配时尝试移除当前设备的排位匹配状态。
+  // 如果云端暂未部署 pvpCancelMatch，前端会静默忽略失败，至少本地会立即停止匹配和心跳。
+  var safeRating = getSafePVPCloudScore();
+  var data = await callPVPCloudFunction('pvpCancelMatch', {
+    nickname: cleanName(playerName || '匿名玩家'),
+    rating: safeRating,
+    rankScore: safeRating,
+    score: safeRating,
+    matchState: 'confirmed',
+    pvpMatchState: 'confirmed',
+    isMatching: false,
+    matching: false
+  }, 8000);
+  if (!data || data.success === false) throw new Error((data && data.message) || 'PVP取消匹配失败');
+  return data;
+}
+
+async function pvpCloudSubmitResult(battleId, result, durationMs, ratingAfter) {
+  var safeRatingAfter = getSafePVPCloudScore(ratingAfter);
+  var data = await callPVPCloudFunction('pvpSubmitResult', {
+    battleId: battleId,
+    result: result,
+    durationMs: Math.max(0, Number(durationMs) || 0),
+    ratingAfter: safeRatingAfter,
+    rating: safeRatingAfter,
+    nickname: cleanName(playerName || '匿名玩家')
+  }, 15000);
+  if (!data || data.success === false) throw new Error((data && data.message) || 'PVP结算失败');
+  return data;
+}
+
+// PVP 不再使用独立排行榜；保留空函数兼容旧版本按钮/缓存，不再主动调用 pvpGetLeaderboard。
+async function pvpCloudGetLeaderboard(limit) {
+  return [];
+}
+
+// ===== 玩家ID系统（本地生成，永久保存在设备上）=====
+// 每个用户首次访问时生成唯一玩家ID，作为排行榜唯一标识
+function getOrCreateUID() {
+  var uidKey = 'polo_player_id';
+  var uid = safeStorageGet(uidKey) || tcbMemoryUid;
+
+  if (!uid) {
+    // 生成正式玩家ID格式：P + 时间戳后6位 + 4位随机字符
+    // 例如：P123456ABCD
+    var timestampPart = String(Date.now()).slice(-6);
+    var randomPart = Math.random().toString(36).substr(2, 4).toUpperCase();
+    uid = 'P' + timestampPart + randomPart;
+    if (!safeStorageSet(uidKey, uid)) tcbMemoryUid = uid;
+  }
+
+  return uid;
+}
+
+// 页面空闲后尝试补传一次本地缓存分数；失败不打扰玩家。
+try {
+  setTimeout(function() { flushPendingRankingUploads(true); }, 3500);
+} catch (e) {}

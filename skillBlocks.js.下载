@@ -1,0 +1,2490 @@
+// 技能积木执行器 - 配置驱动的基础技能系统
+// 目标：先承接“普通远程子弹”类角色，后续拖拽式积木编辑器只需要生成 skillBlocks 配置。
+// 兼容说明：尽量使用 var / 普通函数，避免依赖 eval 或动态代码执行。
+
+var SKILL_BLOCK_ENGINE_VERSION = '1.8.0';
+
+// ============ v1.7 新增：暴怒者自爆链积木 ============
+// wait - 等待X秒
+// explosion - 自身范围伤害
+// selfDestroy - 角色自毁
+// actions 链式执行支持
+
+
+function isSkillBlockEnemy(owner, target) {
+  if (!owner || !target || !target.alive || target === owner) return false;
+  if (typeof owner.isEnemy === 'function') return owner.isEnemy(target);
+  if (typeof isSameFaction === 'function' && isSameFaction(owner, target)) return false;
+  return true;
+}
+
+// v1.8：检查技能积木是否被禁用（支持runtime状态）
+function isSkillBlockDisabled(owner, block) {
+  if (!block) return true;
+  // 优先检查runtime的disabledBlocks（动态修改的状态）
+  if (owner && owner.skillBlockRuntime && owner.skillBlockRuntime.disabledBlocks) {
+    var runtimeDisabled = owner.skillBlockRuntime.disabledBlocks[block.key];
+    if (runtimeDisabled !== undefined) {
+      return runtimeDisabled;
+    }
+  }
+  // 检查runtime的initialDisabled（初始状态）
+  if (owner && owner.skillBlockRuntime && owner.skillBlockRuntime.initialDisabled) {
+    var initialDisabled = owner.skillBlockRuntime.initialDisabled[block.key];
+    if (initialDisabled !== undefined) {
+      return initialDisabled;
+    }
+  }
+  // 回退到配置中的disabled
+  return block.disabled || false;
+}
+
+function getSkillBlockImage(owner, block) {
+  if (!owner || !owner.type) return null;
+
+  var charId = owner.type.id;
+
+  // 自制角色优先使用自己的子弹图
+  if (charId && charId.indexOf('custom_') === 0) {
+    return images[charId + '_bullet'] || null;
+  }
+
+  // 检查皮肤系统的子弹图片
+  var skinIndex = getCurrentSkinIndex(charId);
+  if (skinIndex > 0) {
+    var skins = getSkinsForChar(charId);
+    var skin = skins[skinIndex - 1];
+    if (skin && skin.bullet) {
+      // 支持字符串键名
+      if (typeof skin.bullet === 'string') {
+        return images[skin.bullet] || null;
+      }
+      // 兼容旧格式（Image对象）
+      return skin.bullet || null;
+    }
+  }
+
+  // 积木显式指定的图片优先于角色默认子弹图，方便同一角色不同阶段使用不同子弹。
+  if (block && block.imageKey) {
+    return images[block.imageKey] || null;
+  }
+
+  // 使用默认子弹图片（角色id + _bullet）
+  if (charId && images[charId + '_bullet']) {
+    return images[charId + '_bullet'];
+  }
+
+  return null;
+}
+
+function getSkillBlockEnemyList(owner) {
+  var list = [];
+  if (!owner || typeof aliveCharacters === 'undefined') return list;
+  for (var i = 0; i < aliveCharacters.length; i++) {
+    var c = aliveCharacters[i];
+    if (!c || c === owner || !c.alive) continue;
+    if (!isSkillBlockEnemy(owner, c)) continue;
+    list.push(c);
+  }
+  return list;
+}
+
+function getSkillBlockFriendlyList(owner, includeSelf) {
+  var list = [];
+  if (!owner || typeof aliveCharacters === 'undefined') return list;
+  for (var i = 0; i < aliveCharacters.length; i++) {
+    var c = aliveCharacters[i];
+    if (!c || !c.alive) continue;
+    if (c === owner) {
+      if (includeSelf !== false) list.push(c);
+      continue;
+    }
+    if (typeof isSameFaction === 'function') {
+      if (isSameFaction(owner, c)) list.push(c);
+    } else if (!isSkillBlockEnemy(owner, c)) {
+      list.push(c);
+    }
+  }
+  return list;
+}
+
+function getSkillBlockFriendlyTargetsInRange(owner, block) {
+  var targets = [];
+  if (!owner || !block) return targets;
+  var range = block.range != null ? block.range : (owner.range || 0);
+  var includeSelf = !(block.target && block.target.includeSelf === false);
+  var list = getSkillBlockFriendlyList(owner, includeSelf);
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (!c || !c.alive) continue;
+    if (dist(owner.x, owner.y, c.x, c.y) <= range) targets.push(c);
+  }
+  return targets;
+}
+
+function getSkillBlockTargetEntity(owner, block) {
+  if (!owner) return null;
+  var targetType = block && block.target && block.target.type ? block.target.type : 'nearestEnemy';
+  var requireTargetInRange = !!(block && block.requireTargetInRange);
+  var maxTargetRange = block && block.targetRange != null ? block.targetRange : (block && block.range != null ? block.range : owner.range);
+  function passRange(t) {
+    if (!requireTargetInRange || !t) return true;
+    return dist(owner.x, owner.y, t.x, t.y) <= maxTargetRange;
+  }
+  if (targetType === 'self') return owner;
+  // 多目标友方索敌由 buildSkillBlockTargets / runSkillBlockMelee 专门处理，避免回退到敌人。
+  if (targetType === 'allAlliesInRange' || targetType === 'allFriendlyInRange') return null;
+  if (targetType === 'lowestHpAlly') {
+    var allies = getSkillBlockFriendlyTargetsInRange(owner, block || {});
+    var lowest = null;
+    var lowestRatio = Infinity;
+    for (var ai = 0; ai < allies.length; ai++) {
+      var a = allies[ai];
+      var ratio = a.maxHp > 0 ? a.hp / a.maxHp : 1;
+      if (ratio < lowestRatio) { lowestRatio = ratio; lowest = a; }
+    }
+    return lowest;
+  }
+  if (targetType === 'randomEnemy') {
+    var enemies = getSkillBlockEnemyList(owner);
+    if (!enemies.length) return null;
+    var rangedEnemies = [];
+    for (var rei = 0; rei < enemies.length; rei++) {
+      if (passRange(enemies[rei])) rangedEnemies.push(enemies[rei]);
+    }
+    if (requireTargetInRange) enemies = rangedEnemies;
+    if (!enemies.length) return null;
+    if (block && block.action === 'melee') {
+      var meleeEnemies = [];
+      for (var mi = 0; mi < enemies.length; mi++) {
+        if (dist(owner.x, owner.y, enemies[mi].x, enemies[mi].y) <= owner.range) meleeEnemies.push(enemies[mi]);
+      }
+      if (meleeEnemies.length) return meleeEnemies[Math.floor(Math.random() * meleeEnemies.length)];
+      return isSkillBlockEnemy(owner, owner.target) && passRange(owner.target) ? owner.target : enemies[Math.floor(Math.random() * enemies.length)];
+    }
+    return enemies[Math.floor(Math.random() * enemies.length)];
+  }
+  if (isSkillBlockEnemy(owner, owner.target) && passRange(owner.target)) return owner.target;
+  var nearest = null;
+  var minD = Infinity;
+  var list = getSkillBlockEnemyList(owner);
+  for (var i = 0; i < list.length; i++) {
+    if (!passRange(list[i])) continue;
+    var d = dist(owner.x, owner.y, list[i].x, list[i].y);
+    if (d < minD) { minD = d; nearest = list[i]; }
+  }
+  return nearest;
+}
+
+function predictSkillBlockTarget(owner, projectileSpeed, targetEntity, block) {
+  var target = targetEntity || (owner ? owner.target : null);
+  if (!owner || !isSkillBlockEnemy(owner, target)) return null;
+  var speed = projectileSpeed || 6;
+  var d = dist(owner.x, owner.y, target.x, target.y) || 1;
+  var travelTime = d / speed;
+  var predictFactor = (block && block.predictFactor != null) ? block.predictFactor : 0.6;
+  if (target.isStunned) predictFactor = 0;
+  return {
+    x: target.x + (target.vx || 0) * travelTime * predictFactor,
+    y: target.y + (target.vy || 0) * travelTime * predictFactor,
+    entity: block && block.trackTargetEntity ? target : null
+  };
+}
+
+
+function checkSkillBlockCondition(owner, condition) {
+  if (!condition || !condition.type || condition.type === 'always') return true;
+
+  if (condition.type === 'hpBelow') {
+    var value = condition.value || 0;
+    // <= 1 按百分比，> 1 按固定血量
+    if (value <= 1) return owner.hp <= owner.maxHp * value;
+    return owner.hp <= value;
+  }
+
+  return true;
+}
+
+// ============ 内部机制积木：复活 / 攻击倍率循环 / 通用召唤 ============
+// 这些积木只给官方/社区赛季角色配表使用，默认不开放到玩家自制角色 UI。
+function getSkillBlocksByAction(owner, actionName) {
+  var result = [];
+  if (!owner || !owner.type || !owner.type.skillBlocks || !owner.type.skillBlocks.length) return result;
+  for (var i = 0; i < owner.type.skillBlocks.length; i++) {
+    var block = owner.type.skillBlocks[i];
+    if (block && !isSkillBlockDisabled(owner, block) && block.action === actionName) result.push(block);
+  }
+  return result;
+}
+
+// 兼容旧代码：旧逻辑按单个积木读取，新逻辑按数组读取。
+function getSkillBlockByAction(owner, actionName) {
+  var blocks = getSkillBlocksByAction(owner, actionName);
+  return blocks && blocks.length ? blocks[0] : null;
+}
+
+function applySkillBlockDamageModifiers(owner, baseDamage, context) {
+  var damage = baseDamage;
+  var blocks = getSkillBlocksByAction(owner, 'damageMultiplierCycle');
+  if (!blocks.length) return damage;
+
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  if (!owner.skillBlockRuntime.damageCycles) owner.skillBlockRuntime.damageCycles = {};
+
+  for (var i = 0; i < blocks.length; i++) {
+    var block = blocks[i];
+    var multipliers = block.multipliers || block.values || [1];
+    if (!multipliers.length) continue;
+    var key = getSkillBlockRuntimeKey(block, 'damageCycle');
+    var state = owner.skillBlockRuntime.damageCycles[key];
+    if (!state) {
+      state = { index: 0 };
+      owner.skillBlockRuntime.damageCycles[key] = state;
+    }
+    var mult = multipliers[state.index % multipliers.length];
+    if (mult == null) mult = 1;
+    damage *= mult;
+    state.index++;
+    if (block.loop === false && state.index >= multipliers.length) {
+      state.index = multipliers.length - 1;
+    }
+  }
+  return damage;
+}
+
+function handleSkillBlockOnDeath(target, source) {
+  if (!target || !target.type || !target.type.skillBlocks || !target.type.skillBlocks.length) return false;
+  var blocks = getSkillBlocksByAction(target, 'reviveOnDeath');
+  if (!blocks.length) return false;
+
+  if (!target.skillBlockRuntime) target.skillBlockRuntime = {};
+  if (!target.skillBlockRuntime.reviveCounts) target.skillBlockRuntime.reviveCounts = {};
+
+  for (var i = 0; i < blocks.length; i++) {
+    var block = blocks[i];
+    var trigger = block.trigger || {};
+    if (trigger.type && trigger.type !== 'onDeath') continue;
+    var key = getSkillBlockRuntimeKey(block, 'reviveOnDeath');
+    var used = target.skillBlockRuntime.reviveCounts[key] || 0;
+    var maxTimes = block.maxTimes != null ? block.maxTimes : 1;
+    if (used >= maxTimes) continue;
+
+    target.skillBlockRuntime.reviveCounts[key] = used + 1;
+    target.hasRevived = true;
+
+    if (block.maxHpRatio != null) {
+      target.maxHp = Math.max(1, Math.floor(target.maxHp * block.maxHpRatio));
+    } else if (block.maxHpFlat != null) {
+      target.maxHp = Math.max(1, Math.floor(block.maxHpFlat));
+    }
+
+    var hpRatio = block.hpRatio != null ? block.hpRatio : 1;
+    if (block.hpFlat != null) target.hp = Math.max(1, Math.floor(block.hpFlat));
+    else target.hp = Math.max(1, Math.floor(target.maxHp * hpRatio));
+
+    target.alive = true;
+    if (block.switchIdleImage && block.revivedIdleImageKey) {
+      target.revivedIdleImageKey = block.revivedIdleImageKey;
+    }
+    if (block.atkBonus) {
+      target.atk = Math.floor(target.atk * (1 + block.atkBonus));
+    }
+    if (typeof ReviveEffect === 'function') effects.push(new ReviveEffect(target.x, target.y, target.color));
+    if (typeof FloatingText === 'function') floatingTexts.push(new FloatingText(target.x, target.y - 70, block.text || '复活!', '#f1c40f'));
+    return true;
+  }
+  return false;
+}
+
+function resolveSkillBlockSummonType(summonType) {
+  if (!summonType) return null;
+  if (typeof SUMMON_TYPES !== 'undefined' && SUMMON_TYPES[summonType]) return SUMMON_TYPES[summonType];
+  if (typeof CHAR_TYPES !== 'undefined' && CHAR_TYPES && CHAR_TYPES.length) {
+    for (var i = 0; i < CHAR_TYPES.length; i++) {
+      if (CHAR_TYPES[i] && CHAR_TYPES[i].id === summonType) return CHAR_TYPES[i];
+    }
+  }
+  return null;
+}
+
+function cloneSkillBlockUnitType(unitType) {
+  var copiedType = {};
+  if (!unitType) return copiedType;
+  for (var k in unitType) {
+    if (unitType.hasOwnProperty(k)) copiedType[k] = unitType[k];
+  }
+  return copiedType;
+}
+
+function runSkillBlockHealOverTime(owner, block) {
+  if (!owner || !owner.alive || !block) return false;
+  if (owner.hp >= owner.maxHp) return true;
+  var heal = 0;
+  if (block.healFlat != null) heal = block.healFlat;
+  else if (block.healMaxHpRatio != null) heal = owner.maxHp * block.healMaxHpRatio;
+  else if (block.healHpRatio != null) heal = owner.hp * block.healHpRatio;
+  heal = Math.floor(heal);
+  if (heal <= 0) return true;
+  var actualHeal = Math.min(heal, owner.maxHp - owner.hp);
+  if (actualHeal <= 0) return true;
+  owner.hp += actualHeal;
+  if (block.text !== false && typeof FloatingText === 'function') {
+    floatingTexts.push(new FloatingText(owner.x, owner.y - 35, '+' + actualHeal, '#2ecc71'));
+  }
+  return true;
+}
+
+function runSkillBlockSummonAtPosition(owner, block, spawnX, spawnY) {
+  if (!owner || !block) return false;
+  var summonType = block.summonType || block.unitType;
+  var unitType = resolveSkillBlockSummonType(summonType);
+  if (!unitType) return false;
+
+  var count = block.count || 1;
+  var spawnedAny = false;
+  var bounds = getGameBounds();
+  var margin = block.spawnMargin != null ? block.spawnMargin : 30;
+  var spawnRadius = block.spawnRadius != null ? block.spawnRadius : 0;
+
+  for (var i = 0; i < count; i++) {
+    var angle = Math.random() * Math.PI * 2;
+    var radius = count > 1 ? (spawnRadius || 25) : spawnRadius;
+    var x = spawnX + Math.cos(angle) * radius;
+    var y = spawnY + Math.sin(angle) * radius;
+    x = Math.max(margin, Math.min(bounds.width - margin, x));
+    y = Math.max(margin, Math.min(bounds.height - margin, y));
+
+    var copiedType = cloneSkillBlockUnitType(unitType);
+    if (block.speed != null) copiedType.speed = block.speed;
+    if (block.attackInterval != null) copiedType.cooldown = block.attackInterval;
+    if (block.attackMode === 'melee') copiedType.isRanged = false;
+
+    var baseHp = copiedType.hp || unitType.hp || 1;
+    var hpValue = block.hpFlat != null ? block.hpFlat : baseHp;
+    if (block.hpFromSummonerMaxRate != null) hpValue = Math.floor((owner.maxHp || baseHp) * block.hpFromSummonerMaxRate);
+    hpValue = Math.max(1, hpValue);
+
+    var unit = new Character(copiedType, x, y, {
+      hp: hpValue,
+      maxHp: hpValue,
+      summoner: block.bindSummoner === false ? null : owner,
+      isSummon: true,
+      faction: block.inheritFaction === false ? null : owner.faction
+    });
+    if (block.attackFlat != null) unit.atk = block.attackFlat;
+    if (block.attackFromSummonerRate != null) unit.atk = Math.max(1, Math.floor((owner.atk || 1) * block.attackFromSummonerRate));
+    unit.displayName = null;
+    unit.spawnAnim = 0;
+    unit.preventAttackSummoner = block.preventAttackSummoner !== false;
+    characters.push(unit);
+    spawnedAny = true;
+    if (typeof TeleportEffect === 'function') effects.push(new TeleportEffect(x, y));
+  }
+  if (spawnedAny && typeof updateAliveCache === 'function') updateAliveCache();
+  return spawnedAny;
+}
+
+function handleSkillBlockOnKill(source, killedTarget, context) {
+  if (!source || !source.type || !source.type.skillBlocks || !source.type.skillBlocks.length || !killedTarget) return false;
+  var blocks = getSkillBlocksByAction(source, 'summonOnKill');
+  if (!blocks.length) return false;
+  var ran = false;
+  var spawnX = context && context.x != null ? context.x : killedTarget.x;
+  var spawnY = context && context.y != null ? context.y : killedTarget.y;
+  for (var i = 0; i < blocks.length; i++) {
+    var block = blocks[i];
+    var trigger = block.trigger || { type: 'onKill' };
+    if (trigger.type && trigger.type !== 'onKill') continue;
+    var position = block.position || 'killedTarget';
+    var x = position === 'nearSelf' ? source.x : spawnX;
+    var y = position === 'nearSelf' ? source.y : spawnY;
+    if (runSkillBlockSummonAtPosition(source, block, x, y)) ran = true;
+  }
+  return ran;
+}
+
+
+
+function runSkillBlockApplyStatus(owner, block) {
+  if (!owner || !owner.alive || !block) return false;
+  var target = getSkillBlockTargetEntity(owner, block);
+  var range = block.range != null ? block.range : (owner.range || 400);
+  if (!target || !target.alive || !isSkillBlockEnemy(owner, target)) return false;
+  if (dist(owner.x, owner.y, target.x, target.y) > range) return false;
+
+  var status = block.status || block.effect || block.statusType || 'stun';
+  var duration = block.duration != null ? block.duration : (block.statusDuration != null ? block.statusDuration : 1);
+  if (status === 'stun' || status === 'control') {
+    if (typeof target.stun === 'function') target.stun(duration);
+    if (typeof FloatingText === 'function') floatingTexts.push(new FloatingText(target.x, target.y - 70, '控制', '#f1c40f'));
+    return true;
+  }
+  return false;
+}
+
+function runSkillBlockMagazineBurstShoot(owner, dt, block) {
+  if (!owner || !block) return false;
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  if (!owner.skillBlockRuntime.magazineBursts) owner.skillBlockRuntime.magazineBursts = {};
+
+  var key = getSkillBlockRuntimeKey(block, 'magazineBurst');
+  var state = owner.skillBlockRuntime.magazineBursts[key];
+  if (!state) {
+    state = { firing: false, shotsFired: 0, shotTimer: 0, reloadLeft: 0 };
+    owner.skillBlockRuntime.magazineBursts[key] = state;
+  }
+
+  var dtMs = (dt || 0) * 1000;
+  if (state.reloadLeft > 0) {
+    state.reloadLeft -= dtMs;
+    if (state.reloadLeft < 0) state.reloadLeft = 0;
+    return true;
+  }
+
+  var target = getSkillBlockTargetEntity(owner, block);
+  if (!target || !target.alive) {
+    state.firing = false;
+    state.shotsFired = 0;
+    state.shotTimer = 0;
+    return false;
+  }
+
+  var attackRange = block.range || owner.range || 400;
+  if (dist(owner.x, owner.y, target.x, target.y) > attackRange) {
+    if (!state.firing) return false;
+    state.firing = false;
+    state.shotsFired = 0;
+    state.shotTimer = 0;
+    state.reloadLeft = block.reloadDuration != null ? block.reloadDuration : (owner.cooldown || 2000);
+    return true;
+  }
+
+  if (!state.firing) {
+    state.firing = true;
+    state.shotsFired = 0;
+    state.shotTimer = 0;
+  }
+
+  state.shotTimer -= dtMs;
+  var magazineSize = block.magazineSize || block.burstCount || 1;
+  var shotInterval = block.shotInterval != null ? block.shotInterval : (block.burstInterval || 100);
+  var firedThisFrame = 0;
+  var maxShotsPerFrame = block.maxShotsPerFrame || 3;
+
+  while (state.firing && state.shotTimer <= 0 && state.shotsFired < magazineSize && firedThisFrame < maxShotsPerFrame) {
+    var shotBlock = cloneSkillBlockForShot(block);
+    shotBlock.action = 'shoot';
+    shotBlock.burstCount = 1;
+    shotBlock.burstInterval = 0;
+    shotBlock.count = 1;
+
+    var targets = buildSkillBlockTargets(owner, shotBlock);
+    if (!targets.length) break;
+    createSkillBlockProjectile(owner, shotBlock, targets[0]);
+    state.shotsFired++;
+    firedThisFrame++;
+
+    owner.isAttacking = true;
+    owner.attackEndTimer = block.attackImageDuration || 0.3;
+    if (block.sound) soundManager.play(block.sound);
+
+    if (state.shotsFired >= magazineSize) {
+      state.firing = false;
+      state.shotsFired = 0;
+      state.shotTimer = 0;
+      state.reloadLeft = block.reloadDuration != null ? block.reloadDuration : (owner.cooldown || 2000);
+      break;
+    }
+    state.shotTimer += shotInterval;
+  }
+
+  return true;
+}
+
+
+function runSkillBlockDiceBurstShoot(owner, dt, block) {
+  if (!owner || !block) return false;
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  if (!owner.skillBlockRuntime.diceBursts) owner.skillBlockRuntime.diceBursts = {};
+
+  var key = getSkillBlockRuntimeKey(block, 'diceBurst');
+  var state = owner.skillBlockRuntime.diceBursts[key];
+  if (!state) {
+    state = { firing: false, shotsLeft: 0, shotTimer: 0, delayBeforeFire: 0 };
+    owner.skillBlockRuntime.diceBursts[key] = state;
+  }
+
+  var dtMs = (dt || 0) * 1000;
+
+  // 正在按骰子点数连续发牌；支持先显示骰子，再延迟一小段时间后发射。
+  if (state.firing) {
+    if (state.delayBeforeFire > 0) {
+      state.delayBeforeFire -= dtMs;
+      if (state.delayBeforeFire > 0) return true;
+      state.delayBeforeFire = 0;
+      state.shotTimer = 0;
+    }
+
+    state.shotTimer -= dtMs;
+    var firedThisFrame = 0;
+    var maxShotsPerFrame = block.maxShotsPerFrame || 3;
+    var shotInterval = block.shotInterval != null ? block.shotInterval : 100;
+
+    while (state.firing && state.shotTimer <= 0 && state.shotsLeft > 0 && firedThisFrame < maxShotsPerFrame) {
+      var shotBlock = cloneSkillBlockForShot(block);
+      shotBlock.action = 'shoot';
+      shotBlock.burstCount = 1;
+      shotBlock.burstInterval = 0;
+      shotBlock.count = 1;
+
+      var targets = buildSkillBlockTargets(owner, shotBlock);
+      if (!targets.length) break;
+      createSkillBlockProjectile(owner, shotBlock, targets[0]);
+      state.shotsLeft--;
+      firedThisFrame++;
+
+      owner.isAttacking = true;
+      owner.attackEndTimer = block.attackImageDuration || 0.3;
+      if (block.sound) soundManager.play(block.sound);
+
+      if (state.shotsLeft <= 0) {
+        state.firing = false;
+        state.shotTimer = 0;
+        state.delayBeforeFire = 0;
+        break;
+      }
+      state.shotTimer += shotInterval;
+    }
+    return true;
+  }
+
+  // 没在发射时，由 interval 触发一次掷骰。
+  if (!isSkillBlockTriggerReady(owner, block, dt)) return false;
+
+  var target = getSkillBlockTargetEntity(owner, block);
+  var attackRange = block.range || owner.range || 400;
+  if (!target || !target.alive || dist(owner.x, owner.y, target.x, target.y) > attackRange) {
+    return false;
+  }
+
+  var min = block.diceMin != null ? block.diceMin : 1;
+  var max = block.diceMax != null ? block.diceMax : 6;
+  var diceValue = min + Math.floor(Math.random() * (max - min + 1));
+  state.firing = true;
+  state.shotsLeft = diceValue;
+  state.shotTimer = 0;
+  state.delayBeforeFire = block.diceShowDelay != null ? block.diceShowDelay : 200;
+
+  // 显示在名字下方，绘制逻辑在 Character.draw 中读取。
+  owner.diceValue = diceValue;
+  owner.diceDisplayUntil = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) + (block.diceDisplayDuration || 1200);
+
+  if (typeof FloatingText === 'function') {
+    floatingTexts.push(new FloatingText(owner.x, owner.y - 55, '🎲' + diceValue, '#f1c40f'));
+  }
+
+  markSkillBlockTriggerConsumed(owner, block);
+  return true;
+}
+
+function runSkillBlockSummonUnit(owner, block) {
+  if (!owner || !block) return false;
+  var summonType = block.summonType || block.unitType;
+  var unitTypeTemplate = resolveSkillBlockSummonType(summonType);
+  if (!unitTypeTemplate) return false;
+
+  if (block.showAttackImage) {
+    owner.isAttacking = true;
+    owner.attackEndTimer = block.attackImageDuration || 0.5;
+  }
+
+  var count = block.count || 1;
+  var spawnedAny = false;
+  var bounds = getGameBounds();
+  var spawnRadius = block.spawnRadius != null ? block.spawnRadius : 55;
+  var margin = block.spawnMargin != null ? block.spawnMargin : 30;
+
+  for (var i = 0; i < count; i++) {
+    var unitType = unitTypeTemplate;
+    var angle = Math.random() * Math.PI * 2;
+    var x = owner.x + Math.cos(angle) * spawnRadius;
+    var y = owner.y + Math.sin(angle) * spawnRadius;
+    x = Math.max(margin, Math.min(bounds.width - margin, x));
+    y = Math.max(margin, Math.min(bounds.height - margin, y));
+
+    var hpBase = owner.maxHp || (owner.type && owner.type.hp) || unitType.hp || 1;
+    var hpValue = block.hpFlat != null ? block.hpFlat : Math.floor(hpBase * (block.hpFromSummonerMaxRate != null ? block.hpFromSummonerMaxRate : 1));
+    hpValue = Math.max(1, hpValue);
+    var atkBase = owner.atk || (owner.type && owner.type.atk) || unitType.atk || 1;
+    var atkValue = block.attackFlat != null ? block.attackFlat : Math.floor(atkBase * (block.attackFromSummonerRate != null ? block.attackFromSummonerRate : 1));
+    atkValue = Math.max(1, atkValue);
+
+    var copiedType = cloneSkillBlockUnitType(unitType);
+    if (block.speed != null) copiedType.speed = block.speed;
+    if (block.attackInterval != null) copiedType.cooldown = block.attackInterval;
+    if (block.attackMode === 'melee') copiedType.isRanged = false;
+
+    // 歌姬虚影是固定炮台召唤物：不能移动，只能原地攻击射程内敌人。
+    // 这里在生成时再兜底一次，避免后续配置覆盖或通用远程横向走位导致虚影漂移。
+    var isFixedSingerShadow = summonType === 'singer_shadow' || copiedType.id === 'singer_shadow';
+    if (isFixedSingerShadow) {
+      copiedType.speed = 0;
+      copiedType.holdStill = true;
+      copiedType.holdPositionAlways = true;
+      copiedType.holdPositionInRange = true;
+    }
+
+    var unit = new Character(copiedType, x, y, {
+      hp: hpValue,
+      maxHp: hpValue,
+      summoner: block.bindSummoner === false ? null : owner,
+      isSummon: true,
+      faction: block.inheritFaction === false ? null : owner.faction
+    });
+    unit.atk = atkValue;
+    unit.displayName = null;
+    unit.spawnAnim = 0;
+    unit.preventAttackSummoner = block.preventAttackSummoner !== false;
+    if (isFixedSingerShadow) {
+      unit.speed = 0;
+      unit.vx = 0;
+      unit.vy = 0;
+      unit.holdStill = true;
+      unit.holdPositionAlways = true;
+      unit.holdPositionInRange = true;
+    }
+
+    characters.push(unit);
+    spawnedAny = true;
+    if (typeof TeleportEffect === 'function') effects.push(new TeleportEffect(x, y));
+  }
+
+  if (spawnedAny && typeof updateAliveCache === 'function') updateAliveCache();
+  return spawnedAny;
+}
+
+// v20：通用触发器。时间相关尽量复用 timer/interval，不为单个角色写专属延迟。
+function getSkillBlockRuntimeKey(block, prefix) {
+  var key = block.key || block.refKey || block.runtimeKey || block.action || 'block';
+  return (prefix || 'skillBlock') + '_' + key;
+}
+
+function markSkillBlockTriggerConsumed(owner, block) {
+  if (!owner || !block || !block.trigger || !owner.skillBlockRuntime || !owner.skillBlockRuntime.triggers) return;
+  var trigger = block.trigger;
+  if (trigger === 'onSpawn') trigger = { type: 'onSpawn', once: true };
+
+  if (trigger.type === 'onSpawn') {
+    var spawnKey = getSkillBlockRuntimeKey(block, 'onSpawn');
+    var spawnState = owner.skillBlockRuntime.triggers[spawnKey];
+    if (spawnState && trigger.once !== false) spawnState.done = true;
+    return;
+  }
+
+  if (trigger.type === 'hpBelow') {
+    var hpKey = getSkillBlockRuntimeKey(block, 'hpBelow');
+    var hpState = owner.skillBlockRuntime.triggers[hpKey];
+    if (!hpState) return;
+    hpState.count++;
+    if (trigger.once || (trigger.times != null && hpState.count >= trigger.times)) hpState.done = true;
+    hpState.cooldownLeft = trigger.cooldown || 0;
+  }
+}
+
+function isSkillBlockTriggerReady(owner, block, dt) {
+  if (!owner || !block) return false;
+  var trigger = block.trigger || null;
+  if (!trigger) return true;
+
+  if (trigger === 'onSpawn') trigger = { type: 'onSpawn', once: true };
+
+  if (trigger.type === 'onSpawn') {
+    if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+    if (!owner.skillBlockRuntime.triggers) owner.skillBlockRuntime.triggers = {};
+    var spawnKey = getSkillBlockRuntimeKey(block, 'onSpawn');
+    var spawnState = owner.skillBlockRuntime.triggers[spawnKey];
+    if (!spawnState) {
+      spawnState = { done: false, count: 0 };
+      owner.skillBlockRuntime.triggers[spawnKey] = spawnState;
+    }
+    // 不在这里立刻标记 done；等动作真正执行成功后再消耗触发，
+    // 避免角色刚创建时还没找到目标，onSpawn 被白白用掉。
+    if (trigger.once !== false && spawnState.done) return false;
+    return true;
+  }
+  if (trigger === 'onDamaged') return false; // 受击触发由 handleSkillBlockOnDamaged 处理。
+
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  if (!owner.skillBlockRuntime.triggers) owner.skillBlockRuntime.triggers = {};
+
+  if (trigger.type === 'timer') {
+    var timerKey = getSkillBlockRuntimeKey(block, 'timer');
+    var timerState = owner.skillBlockRuntime.triggers[timerKey];
+    if (!timerState) {
+      timerState = { elapsed: 0, done: false };
+      owner.skillBlockRuntime.triggers[timerKey] = timerState;
+    }
+    if (trigger.once && timerState.done) return false;
+    timerState.elapsed += dt || 0;
+    if (timerState.elapsed * 1000 >= (trigger.delay || 0)) {
+      if (trigger.once) timerState.done = true;
+      else timerState.elapsed = 0;
+      return true;
+    }
+    return false;
+  }
+
+  if (trigger.type === 'hpBelow') {
+    var hpKey = getSkillBlockRuntimeKey(block, 'hpBelow');
+    var hpState = owner.skillBlockRuntime.triggers[hpKey];
+    if (!hpState) {
+      hpState = { done: false, count: 0, cooldownLeft: 0 };
+      owner.skillBlockRuntime.triggers[hpKey] = hpState;
+    }
+    if (trigger.once && hpState.done) return false;
+    if (trigger.times != null && hpState.count >= trigger.times) return false;
+    if (hpState.cooldownLeft > 0) {
+      hpState.cooldownLeft -= (dt || 0) * 1000;
+      return false;
+    }
+    var percent = trigger.percent != null ? trigger.percent : trigger.value;
+    var threshold = percent != null ? owner.maxHp * (percent / 100) : 0;
+    if (trigger.value != null && trigger.value <= 1) threshold = owner.maxHp * trigger.value;
+    if (trigger.value != null && trigger.value > 1 && trigger.percent == null) threshold = trigger.value;
+    if (owner.hp <= threshold) {
+      // 等动作真正跑起来后再计数/进入冷却，避免没有目标时浪费触发次数。
+      return true;
+    }
+    return false;
+  }
+
+  if (trigger.type === 'interval') {
+    var intervalKey = getSkillBlockRuntimeKey(block, 'interval');
+    var intervalState = owner.skillBlockRuntime.triggers[intervalKey];
+    if (!intervalState) {
+      intervalState = { elapsed: 0 };
+      owner.skillBlockRuntime.triggers[intervalKey] = intervalState;
+    }
+    intervalState.elapsed += dt || 0;
+    if (intervalState.elapsed * 1000 >= (trigger.interval || 1000)) {
+      intervalState.elapsed = 0;
+      return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+function isSkillBlockOwnerAllowed(owner, block) {
+  if (!owner || !block) return false;
+  if (block.ownerOnly && (owner.isClone || owner.isSummon || owner.summoner)) return false;
+  if (block.summonOnly && !(owner.isClone || owner.isSummon || owner.summoner)) return false;
+  return true;
+}
+
+// S2通用机制：面具脱落/二阶段切换。
+// 配置位置：CHAR_TYPES里的 s2MaskDrop，避免每个S2角色重复写 hpBelow 触发积木。
+function runS2MaskDropIfNeeded(owner) {
+  if (!owner || !owner.alive || !owner.type) return false;
+  if (owner.type.season !== 'S2') return false;
+
+  var maskConfig = owner.type.s2MaskDrop;
+  if (!maskConfig) return false;
+
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  if (owner.skillBlockRuntime.s2MaskDropped) return false;
+
+  var threshold = null;
+  if (maskConfig.thresholdHp != null) {
+    threshold = maskConfig.thresholdHp;
+  } else if (maskConfig.thresholdRatio != null) {
+    threshold = (owner.maxHp || owner.hp || 0) * maskConfig.thresholdRatio;
+  } else {
+    var percent = maskConfig.thresholdPercent != null ? maskConfig.thresholdPercent : 50;
+    threshold = (owner.maxHp || owner.hp || 0) * (percent / 100);
+  }
+
+  if (owner.hp > threshold) return false;
+
+  var actions = maskConfig.actions || [];
+  if (!actions.length) {
+    actions = [
+      { action: 'spawnEffect', effectType: maskConfig.effectType || 'maskDrop', target: 'self' }
+    ];
+    if (maskConfig.imageKey) actions.push({ action: 'switchImage', imageKey: maskConfig.imageKey });
+    if (maskConfig.name) actions.push({ action: 'setName', name: maskConfig.name });
+    if (maskConfig.disable || maskConfig.enable) actions.push({ action: 'switchSkillBlocks', disable: maskConfig.disable || [], enable: maskConfig.enable || [] });
+    if (maskConfig.properties && maskConfig.properties.length) {
+      for (var i = 0; i < maskConfig.properties.length; i++) {
+        var prop = maskConfig.properties[i];
+        if (prop) actions.push({ action: 'setProperty', property: prop.property, value: prop.value, mode: prop.mode || 'set' });
+      }
+    }
+  }
+
+  var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  var result = executeSkillBlockActionChain(owner, actions, 0, 's2MaskDrop_' + (owner.type.id || owner.id), now);
+  if (result !== false) {
+    owner.skillBlockRuntime.s2MaskDropped = true;
+    owner.maskDropped = true;
+    return true;
+  }
+
+  return false;
+}
+
+
+function buildSkillBlockTargets(owner, block) {
+  var targets = [];
+  if (!owner || !block) return targets;
+
+  var speed = block.speed || 6;
+  var count = block.count || 1;
+  var selectedTarget = getSkillBlockTargetEntity(owner, block);
+  var pattern = block.pattern || 'target';
+  var distance = block.distance || 500;
+  var targetType = block.target && block.target.type ? block.target.type : 'nearestEnemy';
+
+  // 友方多目标：给每个友方生成一个目标点，远程治疗弹不会再错误朝敌人发射。
+  if (targetType === 'allAlliesInRange' || targetType === 'allFriendlyInRange') {
+    var allies = getSkillBlockFriendlyTargetsInRange(owner, block);
+    for (var ai = 0; ai < allies.length; ai++) {
+      if (allies[ai] && allies[ai].alive) targets.push({ x: allies[ai].x, y: allies[ai].y, entity: allies[ai] });
+    }
+    return targets;
+  }
+  if (targetType === 'self') {
+    targets.push({ x: owner.x, y: owner.y, entity: owner });
+    return targets;
+  }
+  if (targetType === 'lowestHpAlly') {
+    var ally = getSkillBlockTargetEntity(owner, block);
+    if (ally && ally.alive) targets.push({ x: ally.x, y: ally.y, entity: ally });
+    return targets;
+  }
+
+  if (pattern === 'radial') {
+    var baseAngle = block.randomBaseAngle ? Math.random() * Math.PI * 2 : (block.baseAngle || 0);
+    var step = (Math.PI * 2) / Math.max(1, count);
+    for (var i = 0; i < count; i++) {
+      var angle = baseAngle + step * i;
+      targets.push({
+        x: owner.x + Math.cos(angle) * distance,
+        y: owner.y + Math.sin(angle) * distance
+      });
+    }
+    return targets;
+  }
+
+  if (pattern === 'randomDirection') {
+    for (var r = 0; r < count; r++) {
+      var randomAngle = Math.random() * Math.PI * 2;
+      targets.push({
+        x: owner.x + Math.cos(randomAngle) * distance,
+        y: owner.y + Math.sin(randomAngle) * distance
+      });
+    }
+    return targets;
+  }
+
+  // v19：西部牛仔的左右开枪表现暂作为特殊发射方向参数，
+  // 单发子弹仍由通用 shoot 积木生成，连射节奏沿用角色原流程。
+  if (pattern === 'horizontalSide') {
+    if (!selectedTarget || !selectedTarget.alive) return targets;
+    var sideAngle = selectedTarget.x > owner.x ? 0 : Math.PI;
+    targets.push({
+      x: owner.x + Math.cos(sideAngle) * distance,
+      y: owner.y + Math.sin(sideAngle) * distance
+    });
+    return targets;
+  }
+
+  var predicted = predictSkillBlockTarget(owner, speed, selectedTarget, block);
+  if (!predicted) return targets;
+
+  if (count <= 1) {
+    targets.push(predicted);
+    return targets;
+  }
+
+  // 多发散射：围绕目标方向按角度展开
+  var baseDx = predicted.x - owner.x;
+  var baseDy = predicted.y - owner.y;
+  var base = Math.atan2(baseDy, baseDx);
+  var spread = block.spread || 0;
+  var start = -spread * (count - 1) / 2;
+  for (var s = 0; s < count; s++) {
+    var a = base + start + spread * s;
+    targets.push({
+      x: owner.x + Math.cos(a) * distance,
+      y: owner.y + Math.sin(a) * distance
+    });
+  }
+  return targets;
+}
+
+function cloneSkillBlockForShot(block) {
+  var copy = {};
+  if (!block) return copy;
+  for (var k in block) {
+    if (block.hasOwnProperty(k)) copy[k] = block[k];
+  }
+  return copy;
+}
+
+function scheduleSkillBlockBurst(owner, block, now) {
+  var burstCount = block.burstCount || 1;
+  var burstInterval = block.burstInterval || 0;
+  if (burstCount <= 1 || burstInterval <= 0) return false;
+
+  var lockedTarget = null;
+  if (block.lockInitialTarget) {
+    lockedTarget = getSkillBlockTargetEntity(owner, block);
+    if (!lockedTarget || !lockedTarget.alive) return false;
+  }
+
+  for (var i = 0; i < burstCount; i++) {
+    var shotBlock = cloneSkillBlockForShot(block);
+    shotBlock.burstCount = 1;
+    shotBlock.burstInterval = 0;
+    pendingShots.push({
+      time: now + i * burstInterval,
+      owner: owner,
+      type: 'skillBlock',
+      block: shotBlock,
+      targetEntity: lockedTarget || null
+    });
+  }
+  return true;
+}
+
+function applySkillBlockOnHit(owner, target, projectile, onHit) {
+  if (!owner || !target || !onHit || !onHit.type || onHit.type === 'none') return;
+
+  if (onHit.type === 'knockback') {
+    var distanceValue = onHit.distance || 40;
+    var dx = target.x - owner.x;
+    var dy = target.y - owner.y;
+    var d = Math.sqrt(dx * dx + dy * dy) || 1;
+    var bounds = getGameBounds();
+    target.x = Math.max(20, Math.min(bounds.width - 20, target.x + (dx / d) * distanceValue));
+    target.y = Math.max(20, Math.min(bounds.height - 20, target.y + (dy / d) * distanceValue));
+    return;
+  }
+
+  if (onHit.type === 'stun') {
+    var duration = onHit.duration || 0.3;
+    if (typeof target.stun === 'function') target.stun(duration);
+    return;
+  }
+
+  if (onHit.type === 'heal') {
+    var healValue = onHit.value != null ? onHit.value : (onHit.healFlat != null ? onHit.healFlat : 0);
+    if (onHit.multiplier != null) healValue += owner.atk * onHit.multiplier;
+    healValue = Math.floor(healValue);
+    if (healValue > 0) {
+      var nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+      if (!owner.skillBlockRuntime.recentHealHits) owner.skillBlockRuntime.recentHealHits = {};
+      var healKey = (target.id || (target.type && target.type.id) || 'target') + '_' + healValue;
+      // 防止同一治疗积木在同一帧/极短时间内重复命中，表现成连续治疗两次。
+      if (owner.skillBlockRuntime.recentHealHits[healKey] && nowMs - owner.skillBlockRuntime.recentHealHits[healKey] < 80) return;
+      owner.skillBlockRuntime.recentHealHits[healKey] = nowMs;
+      target.hp = Math.min(target.maxHp, target.hp + healValue);
+      floatingTexts.push(new FloatingText(target.x, target.y - 45, '+' + healValue, '#2ecc71'));
+    }
+    return;
+  }
+
+  if (onHit.type === 'poison') {
+    var totalDamage = onHit.totalDamage != null ? onHit.totalDamage : (owner.atk * (onHit.totalDamageMultiplier != null ? onHit.totalDamageMultiplier : 1));
+    var duration = onHit.duration != null ? onHit.duration : 10;
+    var tickInterval = onHit.tickInterval != null ? onHit.tickInterval : 1;
+    var tickCount = Math.max(1, Math.ceil(duration / tickInterval));
+    var tickDamage = totalDamage / tickCount;
+    if (!target.skillBlockPoisons) target.skillBlockPoisons = [];
+
+    // 同一来源、同一参数的中毒聚合成一条状态，层数仍叠加，但每秒只结算一次总伤害，避免高层数时大量循环。
+    var poisonKey = (owner.id || owner.type && owner.type.id || 'owner') + '_' + tickInterval + '_' + duration;
+    var existing = null;
+    for (var pi = 0; pi < target.skillBlockPoisons.length; pi++) {
+      if (target.skillBlockPoisons[pi] && target.skillBlockPoisons[pi].key === poisonKey) {
+        existing = target.skillBlockPoisons[pi];
+        break;
+      }
+    }
+    if (existing) {
+      existing.totalDamage += totalDamage;
+      existing.tickDamage += tickDamage;
+      existing.remaining = Math.max(existing.remaining, duration);
+      existing.duration = Math.max(existing.duration || duration, duration);
+      existing.stacks = (existing.stacks || 1) + 1;
+      existing.owner = owner;
+    } else {
+      target.skillBlockPoisons.push({
+        key: poisonKey,
+        owner: owner,
+        totalDamage: totalDamage,
+        duration: duration,
+        remaining: duration,
+        tickInterval: tickInterval,
+        tickTimer: tickInterval,
+        tickDamage: tickDamage,
+        stacks: 1
+      });
+    }
+    floatingTexts.push(new FloatingText(target.x, target.y - 45, existing ? ('中毒x' + existing.stacks) : '中毒', '#8e44ad'));
+    return;
+  }
+
+  if (onHit.type === 'pullToOwner') {
+    var pullOffset = onHit.pullOffset != null ? onHit.pullOffset : ((owner.radius || 20) + (target.radius || 20) + 8);
+    if (typeof ChainPullEffect === 'function') {
+      topEffects.push(new ChainPullEffect(owner.x, owner.y, target.x, target.y, onHit.effectDuration || 0.25, owner.color));
+    }
+    if (target.alive) {
+      var dx = target.x - owner.x;
+      var dy = target.y - owner.y;
+      var d = Math.sqrt(dx * dx + dy * dy) || 1;
+      var bounds = getGameBounds();
+      target.x = Math.max(20, Math.min(bounds.width - 20, owner.x + (dx / d) * pullOffset));
+      target.y = Math.max(20, Math.min(bounds.height - 20, owner.y + (dy / d) * pullOffset));
+      target.vx = 0;
+      target.vy = 0;
+      // 拉拽后可附带短暂减速，避免远程单位刚被拉到身边就立刻高速脱离。
+      if ((onHit.slowDuration || 0) > 0 && typeof target.slow === 'function') {
+        target.slow(onHit.slowDuration, onHit.slowPercent != null ? onHit.slowPercent : 99);
+      }
+    }
+    return;
+  }
+
+  if (onHit.type === 'slow') {
+    if (typeof target.slow === 'function') {
+      target.slow(onHit.duration || 0.5, onHit.slowPercent != null ? onHit.slowPercent : 50);
+      floatingTexts.push(new FloatingText(target.x, target.y - 45, '减速', '#66ccff'));
+    }
+    return;
+  }
+
+  if (onHit.type === 'explosion') {
+    var range = onHit.range || 60;
+    var damageMultiplier = onHit.damageMultiplier != null ? onHit.damageMultiplier : 0.5;
+    var damageFlat = onHit.damageFlat;
+    var damage = damageFlat != null ? damageFlat : Math.floor((projectile ? projectile.dmg : owner.atk) * damageMultiplier);
+    var cx = projectile ? projectile.x : target.x;
+    var cy = projectile ? projectile.y : target.y;
+    var nearby = getNearbyCharacters(cx, cy);
+    for (var i = 0; i < nearby.length; i++) {
+      var c = nearby[i];
+      if (!c || c === owner || c === target) continue;
+      if (isSameFaction(owner, c)) continue;
+      if (dist(cx, cy, c.x, c.y) <= range) {
+        owner.dealDamage(c, damage);
+      }
+    }
+    if (typeof ExplosionEffect === 'function') {
+      effects.push(new ExplosionEffect(cx, cy, range, owner.color));
+    }
+  }
+}
+
+
+
+function updateSkillBlockStatusEffects(target, dt) {
+  if (!target || !target.alive || !target.skillBlockPoisons || !target.skillBlockPoisons.length) return;
+  for (var i = target.skillBlockPoisons.length - 1; i >= 0; i--) {
+    var p = target.skillBlockPoisons[i];
+    if (!p) {
+      target.skillBlockPoisons.splice(i, 1);
+      continue;
+    }
+    p.remaining -= dt;
+    p.tickTimer -= dt;
+    while (p.tickTimer <= 0 && p.remaining > 0) {
+      var poisonOwner = p.owner && p.owner.alive ? p.owner : null;
+      var dmg = Math.max(1, Math.floor(p.tickDamage || 1));
+      target.hp -= dmg;
+      target.hitFlash = 1;
+      floatingTexts.push(new FloatingText(target.x, target.y - 55, '-' + dmg, '#8e44ad'));
+      if (target.hp <= 0) {
+        target.hp = 0;
+        target.alive = false;
+        effects.push(new DeathEffect(target.x, target.y, target.color));
+        if (poisonOwner) poisonOwner.kills = (poisonOwner.kills || 0) + 1;
+      }
+      p.tickTimer += p.tickInterval || 1;
+      if (!target.alive) break;
+    }
+    if (!target.alive || p.remaining <= 0) {
+      target.skillBlockPoisons.splice(i, 1);
+    }
+  }
+}
+
+function runSkillBlockMelee(owner, block) {
+  if (!owner || !block) return false;
+  var effectType = block.effectType || 'punch';
+  var targetType = block.target && block.target.type ? block.target.type : '';
+  if (targetType === 'allAlliesInRange' || targetType === 'allFriendlyInRange') {
+    var allyTargets = getSkillBlockFriendlyTargetsInRange(owner, block);
+    if (!allyTargets.length) return false;
+    for (var ati = 0; ati < allyTargets.length; ati++) {
+      var ally = allyTargets[ati];
+      if (block.onHit) applySkillBlockOnHit(owner, ally, null, block.onHit);
+      if (effectType === 'syringe' && typeof SyringeEffect === 'function') {
+        topEffects.push(new SyringeEffect(owner.x, owner.y - 60, ally, block.effectDuration || 0.25, owner.color, block.effectImageKey || 'doctor_patient_attack', block.effectOptions || {}));
+      } else {
+        topEffects.push(new PunchEffect(ally.x, ally.y, owner.facing, owner.color, null));
+      }
+    }
+    owner.isAttacking = true;
+    owner.attackEndTimer = block.attackImageDuration || 0.3;
+    if (block.sound) soundManager.play(block.sound);
+    return true;
+  }
+
+  var target = getSkillBlockTargetEntity(owner, block);
+  var inRange = target && target.alive && dist(owner.x, owner.y, target.x, target.y) <= (block.range != null ? block.range : owner.range);
+
+  if (effectType === 'racket') {
+    if (inRange) {
+      var meleeDamage = block.damageFlat != null ? block.damageFlat : owner.atk;
+      if (block.damageMultiplier != null) meleeDamage *= block.damageMultiplier;
+      owner.dealDamage(target, applySkillBlockDamageModifiers(owner, meleeDamage, { type: 'melee', block: block }));
+      soundManager.play(block.sound || 'hit');
+      topEffects.push(new RacketEffect(target.x, target.y, owner.facing, owner.color));
+    } else {
+      topEffects.push(new RacketEffect(owner.x, owner.y, owner.facing, owner.color));
+    }
+    owner.isReflecting = true;
+    owner.reflectTimer = block.reflectDuration || 0.5;
+    return true;
+  }
+
+  if (!inRange) return false;
+
+  var meleeDamage = block.damageFlat != null ? block.damageFlat : owner.atk;
+  if (block.damageMultiplier != null) meleeDamage *= block.damageMultiplier;
+  owner.dealDamage(target, applySkillBlockDamageModifiers(owner, meleeDamage, { type: 'melee', block: block }));
+  if (block.onHit) applySkillBlockOnHit(owner, target, null, block.onHit);
+  soundManager.play(block.sound || 'hit');
+
+  if (effectType === 'punch') {
+    var punchImg = null;
+    if (owner.type && owner.type.id && owner.type.id.indexOf('custom_') === 0) {
+      punchImg = images[owner.type.id + '_attack'] || null;
+    }
+    topEffects.push(new PunchEffect(target.x, target.y, owner.facing, owner.color, punchImg));
+  } else if (effectType === 'beg') {
+    topEffects.push(new BegEffect(target.x, target.y, owner.facing, owner.color));
+  } else if (effectType === 'axe') {
+    topEffects.push(new AxeEffect(target.x, target.y, owner.facing, owner.color));
+  } else if (effectType === 'sword') {
+    topEffects.push(new SwordEffect(target.x, target.y, owner.facing, owner.color));
+  } else if (effectType === 'undead') {
+    topEffects.push(new UndeadAttackEffect(target.x, target.y, owner.facing, owner.color));
+  } else if (effectType === 'dry' && typeof DryAttackEffect === 'function') {
+    topEffects.push(new DryAttackEffect(target.x, target.y, owner.facing, owner.color));
+  } else if (effectType === 'chain') {
+    // 锁链命中表现由 onHit: pullToOwner 生成 ChainPullEffect，这里不再额外打拳特效。
+  } else {
+    topEffects.push(new PunchEffect(target.x, target.y, owner.facing, owner.color, null));
+  }
+  return true;
+}
+
+
+function runSkillBlockCaptureProjectile(owner, projectile, block) {
+  if (!isSkillBlockCaptureOwnerValid(owner, projectile, block)) return false;
+
+  var captureConfig = getSkillBlockCaptureConfig(owner, block);
+  var afterCapture = block.afterCapture || { type: block.mode || 'orbit' };
+  var afterType = afterCapture.type || block.mode || 'orbit';
+
+  if (afterType === 'rebound') {
+    return runSkillBlockCaptureAsRebound(owner, projectile, block, captureConfig, afterCapture);
+  }
+
+  // 默认按 orbit 处理，当前用于沉思者。
+  return runSkillBlockCaptureAsOrbit(owner, projectile, block, captureConfig, afterCapture);
+}
+
+function runSkillBlockCaptureAsRebound(owner, projectile, block, captureConfig, afterCapture) {
+  var now = performance.now();
+  var interval = captureConfig.interval || 1000;
+  var limit = captureConfig.rateLimit || 0;
+  if (now - owner.captureIntervalStart >= interval) {
+    owner.captureCount = 0;
+    owner.captureIntervalStart = now;
+  }
+  if (limit > 0 && owner.captureCount >= limit) return false;
+  owner.captureCount++;
+
+  var targets = aliveCharacters.filter(function(c) {
+    return c !== owner && c.alive && c !== projectile.owner &&
+      !((typeof isTeamBattleMode === 'function' ? isTeamBattleMode() : (currentGameMode === 'faction' || currentGameMode === 'pve' || currentGameMode === 'pvp')) && owner.faction && c.faction && owner.faction === c.faction);
+  });
+
+  var target = null;
+  var minDist = Infinity;
+  for (var i = 0; i < targets.length; i++) {
+    var t = targets[i];
+    var td = dist(owner.x, owner.y, t.x, t.y);
+    if (td < minDist) { minDist = td; target = t; }
+  }
+
+  var capturedData = createCapturedProjectile(projectile, owner);
+  var bulletSpeed = afterCapture.speed || block.reboundSpeed || 8;
+  var vx;
+  var vy;
+  if (target) {
+    vx = target.x - capturedData.x;
+    vy = target.y - capturedData.y;
+  } else {
+    vx = -(projectile.vx || 0);
+    vy = -(projectile.vy || 0);
+  }
+  var d = Math.sqrt(vx * vx + vy * vy) || 1;
+  vx = (vx / d) * bulletSpeed;
+  vy = (vy / d) * bulletSpeed;
+
+  projectiles.push(new AvantiReboundBullet(
+    capturedData.x, capturedData.y, vx, vy,
+    capturedData.dmg, capturedData.color, owner,
+    capturedData.projectileRef, capturedData.originalDraw
+  ));
+
+  return true;
+}
+
+function runSkillBlockCaptureAsOrbit(owner, projectile, block, captureConfig, afterCapture) {
+  var maxBullets = captureConfig.maxCount || 10;
+  if (!owner.capturedBullets) owner.capturedBullets = [];
+
+  if (owner.capturedBullets.length < maxBullets) {
+    owner.capturedBullets.push(new CapturedBullet(projectile, owner));
+    return true;
+  }
+
+  // 超过容量时沿用原表现：子弹直接命中捕获者。
+  owner.hp -= projectile.dmg;
+  owner.hitFlash = 1;
+  floatingTexts.push(new FloatingText(owner.x, owner.y - 55, '-' + projectile.dmg, '#ff4444'));
+  if (owner.hp <= 0) {
+    owner.hp = 0;
+    owner.alive = false;
+    effects.push(new DeathEffect(owner.x, owner.y, owner.color));
+  }
+  projectile.alive = false;
+  return true;
+}
+
+
+function resolveSkillBlockEntityRef(owner, refKey) {
+  if (!owner || !refKey || !owner.skillBlockRuntime || !owner.skillBlockRuntime.refs) return null;
+  var entity = owner.skillBlockRuntime.refs[refKey];
+  if (entity && entity.alive) return entity;
+  return null;
+}
+
+function runSkillBlockTeleport(owner, block) {
+  if (!owner || !block) return false;
+
+  var position = block.position || block.targetPosition || null;
+  if (position && (position.type === 'entityRef' || position.type === 'entity')) {
+    var refKey = position.refKey || position.ref || block.entityRef;
+    var targetEntity = resolveSkillBlockEntityRef(owner, refKey);
+    if (!targetEntity) return false;
+
+    effects.push(new TeleportEffect(owner.x, owner.y));
+    effects.push(new TeleportEffect(targetEntity.x, targetEntity.y));
+    owner.x = targetEntity.x;
+    owner.y = targetEntity.y;
+
+    if (block.afterTeleport && block.afterTeleport.destroyEntity) {
+      // 对 entityRef 的销毁做一层保护：时空旅者只销毁自己的分身，避免误删其他引用实体。
+      if (!block.afterTeleport.onlyOwnClone || (targetEntity.isClone && targetEntity.originalOwner === owner)) {
+        targetEntity.alive = false;
+        if (owner.skillBlockRuntime && owner.skillBlockRuntime.refs) owner.skillBlockRuntime.refs[refKey] = null;
+      }
+    }
+    return true;
+  }
+
+  if (typeof owner.scheduleTeleport === 'function') {
+    owner.scheduleTeleport(block.delay || 0, block.range || (owner.type && owner.type.teleportRange), block.cooldown || 0);
+    return true;
+  }
+  return false;
+}
+
+function runSkillBlockSpecialAction(owner, block, now) {
+  if (!owner || !block) return false;
+
+  if (block.action === 'applyStatus') {
+    return runSkillBlockApplyStatus(owner, block);
+  }
+
+  if (block.action === 'car') {
+    if (typeof owner.fireCar === 'function') owner.fireCar();
+    return true;
+  }
+
+  if (block.action === 'drawCards') {
+    if (!owner.isDrawingCards && !owner.cardsReady) {
+      soundManager.play(block.sound || 'cardmaster_attack');
+      owner.handCards = [];
+      owner.drawCardIndex = 0;
+      owner.drawCardTimer = 0;
+      owner.isDrawingCards = true;
+      owner.cardsReady = false;
+    }
+    return true;
+  }
+
+  if (block.action === 'miaobiBullet') {
+    if (typeof owner.fireMiaobiBullet === 'function') owner.fireMiaobiBullet();
+    return true;
+  }
+
+  if (block.action === 'sunglasses') {
+    if (!owner.sunglasses || !owner.sunglasses.alive) {
+      var sunglassesImg = (owner.type && owner.type.id && owner.type.id.indexOf('custom_') === 0)
+        ? images[owner.type.id + '_bullet']
+        : null;
+      if (!isSkillBlockEnemy(owner, owner.target)) return false;
+      owner.sunglasses = new Sunglasses(owner.x, owner.y, owner.target, owner.atk, owner.color, owner, sunglassesImg);
+      projectiles.push(owner.sunglasses);
+    }
+    return true;
+  }
+
+  if (block.action === 'teleport') {
+    // v20：teleport 是通用“设置角色位置”动作；魔术师随机瞬移和时空旅者到分身位置都复用它。
+    return runSkillBlockTeleport(owner, block);
+  }
+
+  if (block.action === 'summonUnit') {
+    return runSkillBlockSummonUnit(owner, block);
+  }
+
+  if (block.action === 'magazineBurstShoot') {
+    return runSkillBlockMagazineBurstShoot(owner, 0, block);
+  }
+  if (block.action === 'diceBurstShoot') {
+    return runSkillBlockDiceBurstShoot(owner, 0, block);
+  }
+
+  if (block.action === 'healOverTime') {
+    return runSkillBlockHealOverTime(owner, block);
+  }
+
+  if (block.action === 'summonHenchman') {
+    if (typeof owner.spawnHenchman === 'function') {
+      return owner.spawnHenchman(block) !== false;
+    }
+    return false;
+  }
+
+  if (block.action === 'chainsawMelee') {
+    runSkillBlockChainsawMelee(owner, block);
+    return true;
+  }
+
+  if (block.action === 'pingpong') {
+    if (typeof owner.firePingpong === 'function') owner.firePingpong();
+    return true;
+  }
+
+  if (block.action === 'clockBullet') {
+    if (isSkillBlockEnemy(owner, owner.target) && typeof ClockBullet === 'function') {
+      var clockImg = (owner.type && owner.type.id && owner.type.id.indexOf('custom_') === 0)
+        ? images[owner.type.id + '_bullet']
+        : null;
+      projectiles.push(new ClockBullet(owner.x, owner.y, { x: owner.target.x, y: owner.target.y }, owner.atk, owner.color, owner, clockImg));
+    }
+    return true;
+  }
+
+  if (block.action === 'chefKnife') {
+    if (owner.knives && typeof owner.throwKnife === 'function') {
+      var knifeSlot = null;
+      for (var k = 0; k < owner.knives.length; k++) {
+        if (owner.knives[k].available) {
+          knifeSlot = owner.knives[k];
+          break;
+        }
+      }
+      if (knifeSlot) owner.throwKnife(knifeSlot);
+    }
+    return true;
+  }
+
+  if (block.action === 'cowboyBullet') {
+    if (typeof owner.fireCowboyBullet === 'function') owner.fireCowboyBullet();
+    return true;
+  }
+
+  if (block.action === 'chargeWindup') {
+    if (isSkillBlockEnemy(owner, owner.target)) {
+      var targetDist = dist(owner.x, owner.y, owner.target.x, owner.target.y);
+      if (targetDist <= owner.range) {
+        owner.isWindingUp = true;
+        owner.windupTimer = 0;
+        owner.windupShakeOffset = 0;
+        owner.chargeStartX = owner.x;
+        owner.chargeStartY = owner.y;
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function runSkillBlockChainsawMelee(owner, block) {
+  if (!owner || !block || !isSkillBlockEnemy(owner, owner.target)) return;
+  if (dist(owner.x, owner.y, owner.target.x, owner.target.y) > owner.range) {
+    owner.chainsawCombo = 0;
+    owner.chainsawCurrentAtk = 0;
+    owner.lastTarget = null;
+    return;
+  }
+
+  if (owner.lastTarget !== owner.target) {
+    owner.chainsawCombo = 0;
+    owner.chainsawCurrentAtk = owner.atk;
+    owner.lastTarget = owner.target;
+  }
+
+  var comboBonus = owner.type.comboBonus || 0.2;
+  var maxCombo = owner.type.maxCombo || 10;
+  var currentDamage = owner.chainsawCurrentAtk || owner.atk;
+
+  if (owner.chainsawCombo > 0) {
+    floatingTexts.push(new FloatingText(owner.x, owner.y - 60, '连击x' + owner.chainsawCombo, '#ff6600'));
+  }
+
+  owner.dealDamage(owner.target, currentDamage);
+  soundManager.play(block.sound || 'hit');
+  topEffects.push(new ChainsawEffect(owner.target.x, owner.target.y, owner.facing, owner.color));
+
+  if (owner.chainsawCombo < maxCombo) {
+    owner.chainsawCombo++;
+    owner.chainsawCurrentAtk = owner.atk * (1 + owner.chainsawCombo * comboBonus);
+  }
+}
+
+function runSkillBlockPostActions(owner, block) {
+  if (!owner || !block || !block.postActions) return;
+  for (var i = 0; i < block.postActions.length; i++) {
+    var action = block.postActions[i];
+    if (!action || !action.type) continue;
+
+    // 轻特殊机制：攻击后延迟瞬移。当前用于魔术师验证，内部仍复用原有 scheduleTeleport/doTeleport，避免改动旧手感。
+    if (action.type === 'delayedTeleport') {
+      if (typeof owner.scheduleTeleport === 'function') {
+        owner.scheduleTeleport(action.delay || 500, action.range || (owner.type && owner.type.teleportRange), action.cooldown || 0);
+      }
+    }
+
+    if (action.type === 'switchTargetAfterShot') {
+      runSkillBlockSwitchTargetAfterShot(owner);
+    }
+  }
+}
+
+function cloneSkillBlockOptions(options) {
+  var copy = {};
+  if (!options) return copy;
+  for (var k in options) {
+    if (!options.hasOwnProperty(k)) continue;
+    var v = options[k];
+    if (v && typeof v === 'object' && !(v instanceof Array)) {
+      var nested = {};
+      for (var nk in v) {
+        if (v.hasOwnProperty(nk)) nested[nk] = v[nk];
+      }
+      copy[k] = nested;
+    } else {
+      copy[k] = v;
+    }
+  }
+  return copy;
+}
+
+function resolveSkillBlockProjectileSpawn(owner, block, targetPos) {
+  var spawn = block.spawn || null;
+  var start = { x: owner.x, y: owner.y };
+  var target = targetPos ? { x: targetPos.x, y: targetPos.y } : { x: owner.x + 1, y: owner.y };
+  if (!spawn || !spawn.type) {
+    return { start: start, target: target };
+  }
+
+  var bounds = getGameBounds();
+
+  // 交通指挥车辆：本质是从底部生成、向上穿透的大号子弹。
+  if (spawn.type === 'bottomAtTarget') {
+    var hasValidOwnerTarget = isSkillBlockEnemy(owner, owner.target);
+    var tx = hasValidOwnerTarget ? owner.target.x : target.x;
+    var ty = hasValidOwnerTarget ? owner.target.y : target.y;
+    return {
+      start: { x: tx, y: bounds.height },
+      target: { x: tx, y: ty + (spawn.targetYOffset || 0) }
+    };
+  }
+
+  // 妙笔233娘：本质是从目标反方向边界生成、飞向本体的穿透子弹。
+  if (spawn.type === 'edgeOppositeTarget') {
+    if (!isSkillBlockEnemy(owner, owner.target)) return { start: start, target: target };
+    var dx = owner.target.x - owner.x;
+    var dy = owner.target.y - owner.y;
+    var startX;
+    var startY;
+    if (Math.abs(dx) > Math.abs(dy)) {
+      startX = dx > 0 ? bounds.width : 0;
+      startY = owner.target.y;
+    } else {
+      startX = owner.target.x;
+      startY = dy > 0 ? bounds.height : 0;
+    }
+    var finalTarget = spawn.target === 'owner'
+      ? { x: owner.x, y: owner.y }
+      : { x: owner.target.x, y: owner.target.y };
+    return {
+      start: { x: startX, y: startY },
+      target: finalTarget
+    };
+  }
+
+  return { start: start, target: target };
+}
+
+function runSkillBlockSwitchTargetAfterShot(owner) {
+  if (!owner || !isSkillBlockEnemy(owner, owner.target)) return;
+  var enemiesInRange = aliveCharacters.filter(function(c) {
+    return c !== owner && c.alive && !isSameFaction(owner, c) && dist(owner.x, owner.y, c.x, c.y) <= owner.range;
+  });
+  if (enemiesInRange.length <= 1) return;
+
+  var otherEnemies = enemiesInRange.filter(function(c) { return c !== owner.target; });
+  if (otherEnemies.length <= 0) return;
+  otherEnemies.sort(function(a, b) {
+    return dist(owner.x, owner.y, a.x, a.y) - dist(owner.x, owner.y, b.x, b.y);
+  });
+  owner.target = otherEnemies[0];
+}
+
+function getSkillBlockActiveProjectileList(owner, block) {
+  if (!owner || !block) return null;
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  if (!owner.skillBlockRuntime.activeProjectiles) owner.skillBlockRuntime.activeProjectiles = {};
+  var limit = block.limit || {};
+  var key = limit.key || block.activeKey || (block.projectileType || block.action || 'projectile');
+  if (!owner.skillBlockRuntime.activeProjectiles[key]) owner.skillBlockRuntime.activeProjectiles[key] = [];
+  var list = owner.skillBlockRuntime.activeProjectiles[key];
+  var aliveList = [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].alive) aliveList.push(list[i]);
+  }
+  owner.skillBlockRuntime.activeProjectiles[key] = aliveList;
+  return aliveList;
+}
+
+function isSkillBlockProjectileLimitReached(owner, block) {
+  if (!block || !block.limit) return false;
+  var maxActive = block.limit.maxActiveProjectiles || block.limit.maxActive || 0;
+  if (!maxActive || maxActive <= 0) return false;
+  var list = getSkillBlockActiveProjectileList(owner, block);
+  return list && list.length >= maxActive;
+}
+
+function rememberSkillBlockActiveProjectile(owner, block, projectile) {
+  if (!projectile || !block || !block.limit) return;
+  var list = getSkillBlockActiveProjectileList(owner, block);
+  if (list) list.push(projectile);
+}
+
+function createSkillBlockProjectile(owner, block, targetPos) {
+  if (!owner || !block || !targetPos) return;
+
+  var dmg = owner.atk;
+  if (block.damageMultiplier != null) dmg = dmg * block.damageMultiplier;
+  if (block.damageFlat != null) dmg = block.damageFlat;
+  dmg = applySkillBlockDamageModifiers(owner, dmg, { type: 'projectile', block: block });
+
+  var speed = block.speed || 6;
+  var emoji = block.emoji || '●';
+  var rotationSpeed = block.rotationSpeed || 0;
+  var img = getSkillBlockImage(owner, block);
+  var options = cloneSkillBlockOptions(block.options || {});
+  if (options.trackOwner) {
+    options.trackTarget = owner;
+    delete options.trackOwner;
+  }
+  var targetType = block.target && block.target.type ? block.target.type : 'nearestEnemy';
+  if (block.onHit) options.onHit = block.onHit;
+  if (targetPos && targetPos.entity) options.trackTarget = targetPos.entity;
+  if (targetType === 'allAlliesInRange' || targetType === 'allFriendlyInRange' || targetType === 'lowestHpAlly' || targetType === 'self') {
+    options.targetFaction = 'ally';
+    if (block.onHit && block.onHit.type === 'heal') options.noDamageOnHit = true;
+  }
+  var projectileType = block.projectileType || 'emoji';
+  var spawnInfo = resolveSkillBlockProjectileSpawn(owner, block, targetPos);
+  var sx = spawnInfo.start.x;
+  var sy = spawnInfo.start.y;
+  var finalTarget = spawnInfo.target;
+
+  // v20：可拾取投射物。当前用于厨师菜刀，底层复用 KnifeBullet / 拾取恢复槽位逻辑；
+  // 对外配置为 shoot + pickupProjectile + ammo/pickup/movement 参数，避免 chefKnife 专属动作继续扩散。
+  if (projectileType === 'pickupProjectile') {
+    if (owner.knives && typeof owner.throwKnife === 'function') {
+      var knifeSlot = null;
+      for (var ks = 0; ks < owner.knives.length; ks++) {
+        if (owner.knives[ks].available) {
+          knifeSlot = owner.knives[ks];
+          break;
+        }
+      }
+      if (knifeSlot) owner.throwKnife(knifeSlot, block);
+    }
+    return;
+  }
+
+  // v19：回收型投掷物。用于嘻哈酷男墨镜，也可复用成回旋镖/飞盘/飞剑等。
+  // 它和普通 shoot 同属投射物系统，只是 movement/limit 参数不同。
+  if (projectileType === 'returningProjectile') {
+    if (isSkillBlockProjectileLimitReached(owner, block)) return;
+    if (typeof ReturningProjectile === 'function') {
+      var rp = new ReturningProjectile(sx, sy, finalTarget, dmg, owner.color, owner, emoji, speed, rotationSpeed, img, options, block.movement || {});
+      projectiles.push(rp);
+      rememberSkillBlockActiveProjectile(owner, block, rp);
+    } else {
+      var fallback = new EmojiProjectile(sx, sy, finalTarget, dmg, owner.color, owner, emoji, speed, rotationSpeed, img, options);
+      projectiles.push(fallback);
+      rememberSkillBlockActiveProjectile(owner, block, fallback);
+    }
+    return;
+  }
+
+  // 第一阶段主推 EmojiProjectile，它是当前项目里最通用、最适合积木化的远程子弹。
+  // v10 起，交通指挥车辆、妙笔233娘边界弹也都收敛为该通用投射物的参数配置。
+  if (projectileType === 'emoji') {
+    if (isSkillBlockProjectileLimitReached(owner, block)) return;
+    var ep = new EmojiProjectile(sx, sy, finalTarget, dmg, owner.color, owner, emoji, speed, rotationSpeed, img, options);
+    projectiles.push(ep);
+    rememberSkillBlockActiveProjectile(owner, block, ep);
+    return;
+  }
+
+  // 预留扩展：旧子弹类逐步接入。它们暂时仍从角色位置发射，后续可继续统一 spawn 参数。
+  if (projectileType === 'bottle') {
+    projectiles.push(new Bottle(sx, sy, finalTarget, dmg, owner.color, owner, img));
+    return;
+  }
+  if (projectileType === 'briefcase') {
+    projectiles.push(new Briefcase(sx, sy, finalTarget, dmg, owner.color, owner, img));
+    return;
+  }
+  if (projectileType === 'nail') {
+    projectiles.push(new Nail(sx, sy, finalTarget, dmg, owner.color, owner, img));
+    return;
+  }
+  if (projectileType === 'zzz') {
+    projectiles.push(new ZzzBullet(sx, sy, finalTarget, dmg, owner.color, owner, img));
+    return;
+  }
+  if (projectileType === 'grenade') {
+    var grenadeRange = block.explosionRange || block.grenadeRange || owner.type.grenadeRange || 80;
+    projectiles.push(new GrenadeProjectile(sx, sy, finalTarget, dmg, owner.color, owner, grenadeRange, img));
+    return;
+  }
+
+  // 未知类型兜底为普通 EmojiProjectile，避免配置错误导致角色完全失效。
+  projectiles.push(new EmojiProjectile(sx, sy, finalTarget, dmg, owner.color, owner, emoji, speed, rotationSpeed, img, options));
+}
+
+
+function handleSkillBlockOnDamaged(attacker, target, damageInfo) {
+  if (!attacker || !target || !target.alive) return false;
+  if (!target.type || !target.type.skillBlocks || !target.type.skillBlocks.length) return false;
+
+  var handled = false;
+
+  for (var i = 0; i < target.type.skillBlocks.length; i++) {
+    var block = target.type.skillBlocks[i];
+    if (!block || isSkillBlockDisabled(target, block)) continue;
+
+    // 支持 trigger 字符串和对象两种形式
+    var triggerType = null;
+    var triggerOnce = false;
+    if (block.trigger === 'onDamaged') {
+      triggerType = 'onDamaged';
+    } else if (block.trigger && block.trigger.type === 'onDamaged') {
+      triggerType = 'onDamaged';
+      triggerOnce = block.trigger.once || false;
+    }
+    if (triggerType !== 'onDamaged') continue;
+
+    // once 触发检查：如果已经触发过，跳过
+    if (triggerOnce) {
+      var runtimeKey = getSkillBlockRuntimeKey(block, 'onDamaged_once');
+      if (target.skillBlockRuntime && target.skillBlockRuntime[runtimeKey]) continue;
+    }
+
+    // v1.7：支持 actions 链式执行
+    if (block.actions && block.actions.length) {
+      // 标记 once 触发已执行
+      if (triggerOnce) {
+        if (!target.skillBlockRuntime) target.skillBlockRuntime = {};
+        var runtimeKey = getSkillBlockRuntimeKey(block, 'onDamaged_once');
+        target.skillBlockRuntime[runtimeKey] = true;
+      }
+      executeSkillBlockActionChain(target, block.actions, 0, getSkillBlockRuntimeKey(block, 'actionChain'), performance.now());
+      handled = true;
+      continue;
+    }
+
+    // 原有单一 action 处理
+    if (block.action === 'counterDamage' || block.action === 'treeCounter') {
+      // v12：受击反伤拆成独立 counterDamage 积木。treeCounter 仅作为旧配置兼容。
+      var counterDmg = block.damageFlat != null ? block.damageFlat :
+        (block.thornDamage != null ? block.thornDamage : ((target.type && target.type.thornDamage) || 20));
+      attacker.hp -= counterDmg;
+      attacker.hitFlash = 1;
+      floatingTexts.push(new FloatingText(attacker.x, attacker.y - 55, '-' + counterDmg, '#ff8800'));
+      if (attacker.hp <= 0) {
+        attacker.hp = 0;
+        attacker.alive = false;
+        effects.push(new DeathEffect(attacker.x, attacker.y, attacker.color));
+        target.kills++;
+      }
+      handled = true;
+
+      // 兼容旧 treeCounter：如果旧配置仍携带 appleChance，就继续执行旧的概率苹果逻辑。
+      if (block.action === 'treeCounter' && block.appleChance != null) {
+        runSkillBlockChanceProjectileOnDamaged(attacker, target, {
+          chance: block.appleChance,
+          projectileType: 'emoji',
+          emoji: block.appleEmoji || '🍎',
+          speed: block.appleSpeed || 6,
+          damageFlat: block.appleDamageFlat,
+          damageMultiplier: block.appleDamageMultiplier || 5,
+          target: 'attacker'
+        });
+      }
+      continue;
+    }
+
+    if (block.action === 'chanceProjectile') {
+      if (runSkillBlockChanceProjectileOnDamaged(attacker, target, block)) handled = true;
+      continue;
+    }
+  }
+
+  return handled;
+}
+
+function runSkillBlockChanceProjectileOnDamaged(attacker, owner, block) {
+  if (!attacker || !owner || !block) return false;
+  var chance = block.chance != null ? block.chance : 100;
+  if (Math.random() * 100 >= chance) return true;
+
+  var targetPoint = { x: attacker.x, y: attacker.y };
+  var dmg = owner.atk;
+  if (block.damageMultiplier != null) dmg = owner.atk * block.damageMultiplier;
+  if (block.damageFlat != null) dmg = block.damageFlat;
+
+  // 优先沿用角色原有方法，保持树苹果表现不变；后续其他角色可直接走通用 projectile 生成。
+  if (owner.attackType === 'tree' && typeof owner.fireAppleBullet === 'function' && (block.emoji || '🍎') === '🍎') {
+    owner.fireAppleBullet(attacker);
+  } else {
+    projectiles.push(new EmojiProjectile(
+      owner.x, owner.y, targetPoint, dmg, owner.color, owner,
+      block.emoji || '●', block.speed || 6, block.rotationSpeed || 0, getSkillBlockImage(owner, block), cloneSkillBlockOptions(block.options || {})
+    ));
+    owner.isAttacking = true;
+    owner.attackEndTimer = block.attackImageDuration || 0.3;
+  }
+  return true;
+}
+
+function runSkillBlockCollisionDamage(owner, dt, block) {
+  if (!owner || !owner.alive || !block) return false;
+
+  if (owner.collisionCooldown > 0) {
+    owner.collisionCooldown -= dt;
+    return true;
+  }
+
+  for (var i = 0; i < aliveCharacters.length; i++) {
+    var c = aliveCharacters[i];
+    if (!c || c === owner) continue;
+    if (!owner.isEnemy(c)) continue;
+
+    var hitDist = dist(owner.x, owner.y, c.x, c.y);
+    var myRadius = block.radius || owner.radius;
+    var otherRadius = c.radius;
+    if (hitDist < myRadius + otherRadius + (block.extraRange || 0)) {
+      var damage = block.damageFlat != null ? block.damageFlat : owner.atk;
+      if (block.damageSource === 'maxHpPercent') damage = Math.floor(c.maxHp * (block.damagePercent || 0));
+      owner.dealDamage(c, damage);
+      soundManager.play(block.sound || 'hit');
+
+      if (block.effectType === 'attackImage' || block.showAttackImage !== false) {
+        owner.isAttacking = true;
+        owner.attackEndTimer = block.attackImageDuration || 0.3;
+      }
+
+      if (block.effectType === 'punch') {
+        topEffects.push(new PunchEffect(c.x, c.y, owner.facing, owner.color));
+      }
+
+      owner.collisionCooldown = block.cooldown != null ? block.cooldown : ((owner.type && owner.type.collisionCooldown) || 0.1);
+      return true;
+    }
+  }
+
+  return true;
+}
+
+function runSkillBlockSpawnActions(owner, dt) {
+  if (!owner || !owner.type) {
+    return false;
+  }
+
+  var ran = false;
+
+  // S2赛季通用机制：50%血以下面具脱落，切换到每个角色配置的二阶段。
+  if (runS2MaskDropIfNeeded(owner)) {
+    ran = true;
+  }
+
+  if (!owner.type.skillBlocks || !owner.type.skillBlocks.length) {
+    return ran;
+  }
+
+  for (var i = 0; i < owner.type.skillBlocks.length; i++) {
+    var block = owner.type.skillBlocks[i];
+    if (!block || isSkillBlockDisabled(owner, block)) {
+      continue;
+    }
+    if (!isSkillBlockOwnerAllowed(owner, block)) continue;
+
+    // Support actions chain (e.g., king holy sword attack)
+    if (block.actions && block.actions.length) {
+      if (!block.trigger) continue;
+      if (!isSkillBlockTriggerReady(owner, block, dt)) continue;
+      var now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      executeSkillBlockActionChain(owner, block.actions, 0, getSkillBlockRuntimeKey(block, 'actionChain'), now);
+      markSkillBlockTriggerConsumed(owner, block);
+      ran = true;
+      continue;
+    }
+
+    // 无目标/一次性类积木统一从这里走 trigger：onSpawn、timer、hpBelow 等。
+    // 没有 trigger 的动作仍由攻击链 executeSkillBlocks 处理，例如魔术师的“攻击后瞬移”。
+    var actionNeedsNoTarget = block.action === 'summonEntity' || block.action === 'summonStand' || block.action === 'teleport' || block.action === 'summonHenchman' || block.action === 'summonUnit' || block.action === 'magazineBurstShoot' || block.action === 'diceBurstShoot' || block.action === 'healOverTime' || block.action === 'applyStatus' || (block.action === 'shoot' && block.trigger && block.trigger.type === 'interval') || (block.action === 'melee' && block.target && (block.target.type === 'allAlliesInRange' || block.target.type === 'allFriendlyInRange'));
+    var isTriggeredCombatAction = block.trigger && block.trigger.type && block.trigger.type !== 'interval' && (block.action === 'shoot' || block.action === 'melee');
+    var isFrameAction = block.action === 'magazineBurstShoot' || block.action === 'diceBurstShoot';
+    // v1.8：支持 hpBelow 触发器的 actions 链
+    var isHpBelowAction = block.trigger && block.trigger.type === 'hpBelow' && block.actions && block.actions.length;
+    if ((!actionNeedsNoTarget && !isTriggeredCombatAction && !isFrameAction && !isHpBelowAction) || (!block.trigger && !isFrameAction)) continue;
+
+    if (!isFrameAction && !isSkillBlockTriggerReady(owner, block, dt)) continue;
+
+    var actionRan = false;
+    if (block.action === 'summonEntity') {
+      actionRan = runSkillBlockSummonEntity(owner, block) !== false;
+    } else if (block.action === 'summonStand') {
+      actionRan = runSkillBlockSummonStand(owner, block) !== false;
+    } else if (block.action === 'teleport') {
+      actionRan = runSkillBlockTeleport(owner, block) !== false;
+    } else if (block.action === 'summonHenchman' || block.action === 'summonUnit') {
+      actionRan = runSkillBlockSpecialAction(owner, block) !== false;
+    } else if (block.action === 'magazineBurstShoot') {
+      actionRan = runSkillBlockMagazineBurstShoot(owner, dt, block) !== false;
+    } else if (block.action === 'diceBurstShoot') {
+      actionRan = runSkillBlockDiceBurstShoot(owner, dt, block) !== false;
+    } else if (block.action === 'applyStatus') {
+      actionRan = runSkillBlockApplyStatus(owner, block) !== false;
+    } else if (block.action === 'healOverTime') {
+      actionRan = runSkillBlockHealOverTime(owner, block) !== false;
+    } else if (block.action === 'shoot') {
+      var targets = buildSkillBlockTargets(owner, block);
+      if (targets.length) {
+        var currentNow = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        if (scheduleSkillBlockBurst(owner, block, currentNow)) {
+          actionRan = true;
+        } else {
+          for (var ti = 0; ti < targets.length; ti++) createSkillBlockProjectile(owner, block, targets[ti]);
+          actionRan = true;
+        }
+      }
+    } else if (block.action === 'melee') {
+      actionRan = runSkillBlockMelee(owner, block) !== false;
+    }
+
+    if (actionRan) {
+      markSkillBlockTriggerConsumed(owner, block);
+      ran = true;
+    }
+  }
+  return ran;
+}
+
+function runSkillBlockSummonStand(owner, block) {
+  if (!owner || !block) return false;
+  if (owner.stand && owner.stand.alive) return true;
+  if (typeof Stand !== 'function') return false;
+
+  var standConfig = owner.type || {};
+  if (block) {
+    var copied = {};
+    for (var k in standConfig) {
+      if (standConfig.hasOwnProperty(k)) copied[k] = standConfig[k];
+    }
+    if (block.standImage) copied.standImage = block.standImage;
+    if (block.standMode) copied.standMode = block.standMode;
+    if (block.standType) copied.standType = block.standType;
+    standConfig = copied;
+  }
+
+  owner.stand = new Stand(owner, standConfig);
+  return true;
+}
+
+function runSkillBlockSummonEntity(owner, block) {
+  if (!owner || !block) return false;
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  var key = block.key || ('summonEntity_' + (block.summonType || 'unit'));
+  if (owner.skillBlockRuntime[key]) return true;
+
+  var count = block.count || 1;
+  if (!owner.guards) owner.guards = [];
+
+  if (!owner.skillBlockRuntime.refs) owner.skillBlockRuntime.refs = {};
+
+  // guard：国王士兵。通用 summonEntity 入口 + movement.orbit + collisionDamage。
+  if (block.summonType === 'guard' && typeof owner.spawnGuard === 'function') {
+    for (var i = 0; i < count; i++) {
+      var angle = (i / Math.max(1, count)) * Math.PI * 2;
+      var guard = owner.spawnGuard(angle, block);
+      if (guard) owner.guards.push(guard);
+      if (guard && block.refKey) owner.skillBlockRuntime.refs[block.refKey] = guard;
+    }
+    owner.skillBlockRuntime[key] = true;
+    return true;
+  }
+
+  // clone：时空旅者分身。它仍复用原 spawnCloneAt，避免改动分身战斗表现；
+  // 但触发方式和引用保存已经改为通用 summonEntity + timer + refKey。
+  if (block.summonType === 'clone' && typeof owner.spawnCloneAt === 'function') {
+    var clone = owner.spawnCloneAt(owner.x, owner.y, block);
+    if (clone && block.refKey) owner.skillBlockRuntime.refs[block.refKey] = clone;
+    owner.hasSpawnedClone = true;
+    owner.skillBlockRuntime[key] = true;
+    return true;
+  }
+
+  owner.skillBlockRuntime[key] = true;
+  return false;
+}
+
+function runSkillBlockPassiveActions(owner, dt) {
+  if (!owner || !owner.type || !owner.type.skillBlocks || !owner.type.skillBlocks.length) return false;
+  var ran = false;
+  for (var i = 0; i < owner.type.skillBlocks.length; i++) {
+    var block = owner.type.skillBlocks[i];
+    if (!block || isSkillBlockDisabled(owner, block)) continue;
+    if (block.action === 'collisionDamage') {
+      runSkillBlockCollisionDamage(owner, dt, block);
+      ran = true;
+    }
+  }
+  return ran;
+}
+
+function executeSkillBlocks(owner, now, blocks) {
+  if (!owner || !blocks || !blocks.length) return false;
+
+  for (var i = 0; i < blocks.length; i++) {
+    var block = blocks[i];
+    if (!block || isSkillBlockDisabled(owner, block)) continue;
+    if (block.trigger && block.trigger.type && block.trigger.type !== 'interval') continue;
+    if (block.action === 'healOverTime' || block.action === 'summonOnKill' || block.action === 'reviveOnDeath' || block.action === 'diceBurstShoot') continue;
+    if (!checkSkillBlockCondition(owner, block.condition)) continue;
+
+    // Skip actions chain blocks - they are handled by runSkillBlockSpawnActions
+    if (block.actions && block.actions.length) {
+      continue;
+    }
+
+    if (block.action === 'shoot') {
+      if (scheduleSkillBlockBurst(owner, block, now)) {
+        // 连发由 pendingShots 队列逐发执行，避免 setTimeout 在旧 WebView 下失控。
+      } else {
+        var targets = buildSkillBlockTargets(owner, block);
+        for (var j = 0; j < targets.length; j++) {
+          createSkillBlockProjectile(owner, block, targets[j]);
+        }
+      }
+    } else if (block.action === 'melee') {
+      runSkillBlockMelee(owner, block);
+    } else {
+      // v7 修复：高级动作积木在 executeSkillBlocks 主链路中执行。
+      runSkillBlockSpecialAction(owner, block, now);
+    }
+
+    runSkillBlockPostActions(owner, block);
+
+    if (block.sound) {
+      soundManager.play(block.sound);
+    }
+  }
+
+  return true;
+}
+
+// ============ v1.7 新增积木：wait / explosion / selfDestroy / actions链 ============
+
+// 执行单个动作积木
+function runSkillBlockSingleAction(owner, actionBlock, now) {
+  if (!owner || !owner.alive || !actionBlock) return false;
+
+  // wait 等待积木 - 返回需要等待的时间，由调度器处理
+  if (actionBlock.action === 'wait') {
+    return { type: 'wait', duration: (actionBlock.duration || 1) * 1000 };
+  }
+
+  // explosion 范围爆炸积木
+  if (actionBlock.action === 'explosion') {
+    return runSkillBlockExplosion(owner, actionBlock);
+  }
+
+  // selfDestroy 自毁积木
+  if (actionBlock.action === 'selfDestroy') {
+    return runSkillBlockSelfDestroy(owner, actionBlock);
+  }
+
+  // spawnEffect 生成特效积木
+  if (actionBlock.action === 'spawnEffect') {
+    return runSkillBlockSpawnEffect(owner, actionBlock);
+  }
+
+  // damage 直接伤害积木
+  if (actionBlock.action === 'damage') {
+    return runSkillBlockDamage(owner, actionBlock);
+  }
+
+  // applyStatus 状态积木：目前支持 stun/control，可复用给法官控制等角色。
+  if (actionBlock.action === 'applyStatus') {
+    return runSkillBlockApplyStatus(owner, actionBlock);
+  }
+
+  // switchImage 切换图片积木
+  if (actionBlock.action === 'switchImage') {
+    return runSkillBlockSwitchImage(owner, actionBlock);
+  }
+
+  // switchSkillBlocks 切换技能积木启用状态
+  if (actionBlock.action === 'switchSkillBlocks') {
+    return runSkillBlockSwitchSkillBlocks(owner, actionBlock);
+  }
+
+  // setProperty 设置属性积木
+  if (actionBlock.action === 'setProperty') {
+    return runSkillBlockSetProperty(owner, actionBlock);
+  }
+
+  // heal 治疗/吸血积木
+  if (actionBlock.action === 'heal') {
+    return runSkillBlockHeal(owner, actionBlock);
+  }
+
+  // setName 设置名字积木
+  if (actionBlock.action === 'setName') {
+    return runSkillBlockSetName(owner, actionBlock);
+  }
+
+  // 其他动作走原有逻辑
+  if (actionBlock.action === 'shoot') {
+    var targets = buildSkillBlockTargets(owner, actionBlock);
+    if (!targets.length) return false;
+    if (scheduleSkillBlockBurst(owner, actionBlock, now || ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()))) {
+      return true;
+    }
+    for (var j = 0; j < targets.length; j++) {
+      createSkillBlockProjectile(owner, actionBlock, targets[j]);
+    }
+    return true;
+  }
+
+  if (actionBlock.action === 'melee') {
+    runSkillBlockMelee(owner, actionBlock);
+    return true;
+  }
+
+  // 高级动作
+  runSkillBlockSpecialAction(owner, actionBlock, now);
+  return true;
+}
+
+// explosion - 自身位置范围伤害
+function runSkillBlockExplosion(owner, block) {
+  if (!owner || !owner.alive) return false;
+
+  var damage = block.damage || 100;
+  var range = block.range != null ? block.range : (owner.range || 100);
+  var x = owner.x;
+  var y = owner.y;
+
+  // 创建爆炸特效
+  effects.push(new ExplosionEffect(x, y, range, owner.color));
+
+  // 播放音效（使用hit作为爆炸音效）
+  soundManager.play('hit');
+
+  // 默认只伤害敌方，避免排位/阵营战误伤自己人。
+  // 如需敌我不分，可在积木配置中显式设置 affectAllies: true。
+  var affectAllies = block.affectAllies === true;
+  var hitCount = 0;
+  for (var i = 0; i < characters.length; i++) {
+    var target = characters[i];
+    if (!target || !target.alive) continue;
+    if (!affectAllies && !isSkillBlockEnemy(owner, target)) continue;
+    var d = dist(x, y, target.x, target.y);
+    if (d <= range) {
+      // 造成伤害
+      target.hp -= damage;
+      target.hitFlash = 1;
+      floatingTexts.push(new FloatingText(target.x, target.y - 55, '-' + damage, '#ff4444'));
+      hitCount++;
+
+      // 检查死亡
+      if (target.hp <= 0) {
+        target.hp = 0;
+        target.alive = false;
+        effects.push(new DeathEffect(target.x, target.y, target.color));
+        if (owner && owner !== target) owner.kills++;
+      }
+    }
+  }
+
+  updateAliveCache();
+  return { type: 'explosion', hitCount: hitCount };
+}
+
+// selfDestroy - 角色自毁
+function runSkillBlockSelfDestroy(owner, block) {
+  if (!owner) return false;
+
+  // 角色死亡
+  owner.hp = 0;
+  owner.alive = false;
+  effects.push(new DeathEffect(owner.x, owner.y, owner.color));
+
+  updateAliveCache();
+  return { type: 'selfDestroy' };
+}
+
+// 执行动作链（支持 wait 延迟）
+function executeSkillBlockActionChain(owner, actions, startIndex, runtimeKey, now) {
+  if (!owner || !owner.alive || !actions || !actions.length) return false;
+  if (startIndex >= actions.length) return true; // 链执行完毕
+
+  var actionBlock = actions[startIndex];
+  var result = runSkillBlockSingleAction(owner, actionBlock, now);
+
+  // 动作执行失败，停止后续动作（除非是wait）
+  if (!result && actionBlock.action !== 'wait') {
+    return false;
+  }
+
+  // wait 返回需要等待，注册延迟执行
+  if (result && result.type === 'wait') {
+    var waitDuration = result.duration || 1000;
+    // 给角色添加倒计时显示属性
+    owner.selfExplodeCountdown = waitDuration / 1000;
+    owner.selfExplodeStartTime = performance.now();
+    // 使用 pendingActions 风格的延迟队列
+    pendingActions.push({
+      owner: owner,
+      actions: actions,
+      currentIndex: startIndex + 1,
+      runtimeKey: runtimeKey,
+      executeTime: performance.now() + waitDuration,
+      isCountdown: true
+    });
+    return true;
+  }
+
+  // 其他动作继续执行下一个
+  if (startIndex + 1 < actions.length) {
+    return executeSkillBlockActionChain(owner, actions, startIndex + 1, runtimeKey, now);
+  }
+
+  return true;
+}
+
+// spawnEffect 生成特效积木
+function runSkillBlockSpawnEffect(owner, block) {
+  if (!owner || !owner.alive) return false;
+
+  var effectType = block.effectType || 'holySword';
+  var targetType = block.target || 'nearestEnemy';
+  var offset = block.offset || { x: 0, y: -50 };
+  var duration = block.duration || 0.3;
+
+  // 获取目标
+  var target = null;
+  if (targetType === 'nearestEnemy') {
+    target = getSkillBlockTargetEntity(owner, block);
+  } else if (targetType === 'self') {
+    target = owner;
+  }
+
+  if (!target || !target.alive) return false;
+
+  // v1.8：检查目标是否在攻击范围内（针对攻击特效）
+  if (effectType === 'holySword' || effectType === 'kingBeggarPunch' || effectType === 'cage') {
+    var targetDist = dist(owner.x, owner.y, target.x, target.y);
+    var effectRange = block.range != null ? block.range : (owner.range || 0);
+    if (targetDist > effectRange) {
+      return false; // 目标超出当前攻击/索敌范围
+    }
+  }
+
+  // 计算生成位置（目标位置 + 偏移）
+  var spawnX = target.x + offset.x;
+  var spawnY = target.y + offset.y;
+
+  // 创建特效
+  if (effectType === 'holySword' && typeof HolySwordEffect === 'function') {
+    effects.push(new HolySwordEffect(spawnX, spawnY, target, duration, owner.color));
+  }
+
+  // 牢笼特效：复用 spawnEffect 的目标定位方式，类似圣剑从头顶降下。
+  if (effectType === 'cage' && typeof CageDropEffect === 'function') {
+    effects.push(new CageDropEffect(spawnX, spawnY, target, duration, owner.color, block.imageKey || block.cageImageKey || 'judge_prisoner_cage'));
+  }
+
+  // 面具脱落特效
+  if (effectType === 'maskDrop' && typeof MaskDropEffect === 'function') {
+    effects.push(new MaskDropEffect(target.x, target.y, owner.color));
+  }
+
+  // 国王乞丐专属拳头特效
+  if (effectType === 'kingBeggarPunch' && typeof KingBeggarPunchEffect === 'function') {
+    effects.push(new KingBeggarPunchEffect(owner.x, owner.y, target, duration, owner.color));
+  }
+
+  return { type: 'spawnEffect', effectType: effectType };
+}
+
+// damage 直接伤害积木
+function runSkillBlockDamage(owner, block) {
+  if (!owner || !owner.alive) return false;
+
+  var target = getSkillBlockTargetEntity(owner, block);
+  if (!target || !target.alive) return false;
+
+  // v1.8：检查目标是否在攻击范围内
+  var targetDist = dist(owner.x, owner.y, target.x, target.y);
+  if (targetDist > owner.range) {
+    return false; // 目标超出攻击范围
+  }
+
+  // 计算伤害
+  var damage = owner.atk;
+  if (block.multiplier != null) {
+    damage = damage * block.multiplier;
+  }
+  if (block.damageFlat != null) {
+    damage = block.damageFlat;
+  }
+  damage = Math.floor(damage);
+
+  // 造成伤害
+  owner.dealDamage(target, damage);
+
+  return { type: 'damage', damage: damage };
+}
+
+// pendingActions 延迟动作队列（类似 pendingShots）
+var pendingActions = [];
+
+function updatePendingActions(dt) {
+  var now = performance.now();
+  var pendingActionCopy = pendingActions.slice();
+  pendingActions = [];
+
+  for (var i = 0; i < pendingActionCopy.length; i++) {
+    var action = pendingActionCopy[i];
+    if (!action || !action.owner || !action.owner.alive) continue;
+
+    if (now >= action.executeTime) {
+      // 时间到了，执行下一个动作
+      executeSkillBlockActionChain(action.owner, action.actions, action.currentIndex, action.runtimeKey, now);
+    } else {
+      // 还没到时间，继续等待
+      pendingActions.push(action);
+    }
+  }
+}
+
+// ============ v1.8 新增积木：switchImage / switchSkillBlocks / setProperty / heal ============
+
+// switchImage - 切换角色图片（面具脱落效果）
+function runSkillBlockSwitchImage(owner, block) {
+  if (!owner || !owner.alive) return false;
+
+  var imageKey = block.imageKey;
+  if (!imageKey) return false;
+
+  // 切换图片键值
+  owner.currentImageKey = imageKey;
+
+  // 如果有对应的图片资源，更新显示图片
+  if (typeof images !== 'undefined' && images[imageKey]) {
+    owner.currentImage = images[imageKey];
+  }
+
+  return { type: 'switchImage', imageKey: imageKey };
+}
+
+// switchSkillBlocks - 切换技能积木启用状态
+function runSkillBlockSwitchSkillBlocks(owner, block) {
+  if (!owner || !owner.alive) return false;
+  if (!owner.type || !owner.type.skillBlocks || !owner.type.skillBlocks.length) return false;
+
+  var disableKeys = block.disable || [];  // 要禁用的技能键值数组
+  var enableKeys = block.enable || [];    // 要启用的技能键值数组
+
+  // v1.8：使用runtime状态存储disabled，避免修改原始配置
+  if (!owner.skillBlockRuntime) owner.skillBlockRuntime = {};
+  if (!owner.skillBlockRuntime.disabledBlocks) owner.skillBlockRuntime.disabledBlocks = {};
+
+  // 处理禁用
+  for (var i = 0; i < disableKeys.length; i++) {
+    var key = disableKeys[i];
+    owner.skillBlockRuntime.disabledBlocks[key] = true;
+  }
+
+  // 处理启用
+  for (var i = 0; i < enableKeys.length; i++) {
+    var key = enableKeys[i];
+    owner.skillBlockRuntime.disabledBlocks[key] = false;
+  }
+
+  return { type: 'switchSkillBlocks', disabled: disableKeys, enabled: enableKeys };
+}
+
+// setProperty - 设置角色属性
+function runSkillBlockSetProperty(owner, block) {
+  if (!owner || !owner.alive) return false;
+
+  var property = block.property;  // 属性名：speed, atk, range等
+  var value = block.value;        // 新值
+  var mode = block.mode || 'set'; // 模式：set(设置), add(增加), multiply(乘法)
+
+  if (!property || value == null) return false;
+
+  // 根据模式设置属性
+  if (mode === 'set') {
+    owner[property] = value;
+  } else if (mode === 'add') {
+    owner[property] = (owner[property] || 0) + value;
+  } else if (mode === 'multiply') {
+    owner[property] = (owner[property] || 0) * value;
+  }
+
+  // 特殊处理某些属性：这里不要再把 speed 强行写回 value，
+  // 否则 multiply/add 模式会被覆盖成原始参数。
+  if (property === 'speed') {
+    owner.speed = owner[property];
+  }
+
+  return { type: 'setProperty', property: property, value: owner[property] };
+}
+
+// heal - 治疗/吸血积木
+function runSkillBlockHeal(owner, block) {
+  if (!owner || !owner.alive) return false;
+
+  var amount = block.amount || 0;
+  var multiplier = block.multiplier || 0;  // 基于攻击力的倍数
+  var target = block.target || 'self';     // 目标：self(自己), ally(友方)
+
+  // 计算治疗量
+  var healAmount = amount;
+  if (multiplier > 0) {
+    healAmount += owner.atk * multiplier;
+  }
+  healAmount = Math.floor(healAmount);
+
+  if (healAmount <= 0) return false;
+
+  // 执行治疗
+  var healTarget = owner;
+  if (target === 'ally') {
+    // 寻找最近的友方单位
+    healTarget = findNearestAlly(owner);
+  }
+
+  if (!healTarget || !healTarget.alive) return false;
+
+  // 应用治疗
+  var oldHp = healTarget.hp;
+  healTarget.hp = Math.min(healTarget.hp + healAmount, healTarget.maxHp || healTarget.hp);
+  var actualHeal = healTarget.hp - oldHp;
+
+  // 显示治疗文字
+  if (actualHeal > 0) {
+    floatingTexts.push(new FloatingText(healTarget.x, healTarget.y - 55, '+' + actualHeal, '#44ff44'));
+  }
+
+  return { type: 'heal', amount: actualHeal };
+}
+
+// setName - 设置角色名字
+function runSkillBlockSetName(owner, block) {
+  if (!owner || !owner.alive) return false;
+
+  var name = block.name;
+  if (!name) return false;
+
+  // 保存原始名字（如果需要）
+  if (!owner.originalName) {
+    owner.originalName = owner.name;
+  }
+
+  // 设置动态名字（用于显示，不影响序号）
+  owner.dynamicName = name;
+
+  return { type: 'setName', name: name };
+}
+
+// 辅助函数：寻找最近的友方单位
+function findNearestAlly(owner) {
+  if (!owner) return null;
+
+  var nearest = null;
+  var minDist = Infinity;
+
+  for (var i = 0; i < characters.length; i++) {
+    var char = characters[i];
+    if (!char || !char.alive || char === owner) continue;
+    if (char.team === owner.team) {
+      var d = dist(owner.x, owner.y, char.x, char.y);
+      if (d < minDist) {
+        minDist = d;
+        nearest = char;
+      }
+    }
+  }
+
+  return nearest || owner;  // 找不到友方则返回自己
+}

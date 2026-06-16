@@ -1,0 +1,714 @@
+// VVCLH CloudBase 角色广场接入（polo小球）
+// 仅使用 fetch + HTTP GET，不使用 CloudBase Web SDK / 匿名登录 / app.callFunction
+var ROLE_GALLERY_API_BASE = 'https://vvclh-d3ga5az78fa36492c-1424407851.ap-shanghai.app.tcloudbase.com';
+var ROLE_GALLERY_UPLOAD_API = ROLE_GALLERY_API_BASE + '/poloUploadRoleAsset';
+var ROLE_GALLERY_GAME_ID = 'polo_ball';
+var ROLE_GALLERY_ITEM_TYPE = 'custom_role';
+var POLO_ROLE_GALLERY_PAGE_SIZE = 12;
+var ROLE_GALLERY_PAGE_SIZE = POLO_ROLE_GALLERY_PAGE_SIZE;
+var ROLE_GALLERY_MAX_CACHE_PAGES = 5;
+var ROLE_GALLERY_FRONTEND_VERSION = '20260524_cache_size60_page12';
+var ROLE_GALLERY_CACHE_KEY = 'polo_role_gallery_cache_v1';
+var ROLE_GALLERY_CACHE_TTL = 60 * 60 * 1000;
+var roleGalleryPage = 1;
+var roleGalleryLoading = false;
+var roleGalleryHasMore = true;
+var roleGalleryItems = [];
+var roleGalleryReachedBottom = false;
+
+function rgEncode(value) {
+  if (value === undefined || value === null) return '';
+  return encodeURIComponent(String(value));
+}
+
+function getRoleGalleryVisitorId() {
+  var key = 'polo_role_gallery_visitor_id';
+  var id = localStorage.getItem(key);
+  if (!id) {
+    id = 'polo_v_' + Date.now().toString(36) + '_' + Math.random().toString(36).substr(2, 6);
+    localStorage.setItem(key, id);
+  }
+  return id;
+}
+
+function getRoleGalleryAuthorName() {
+  try {
+    if (typeof playerName !== 'undefined' && playerName) return playerName;
+    var savedName = localStorage.getItem('polo_player_name');
+    if (savedName) return savedName;
+  } catch (e) {}
+  var id = getRoleGalleryVisitorId();
+  return '游客' + id.slice(-4).toUpperCase();
+}
+
+function roleGalleryBuildUrl(action, params) {
+  var url = ROLE_GALLERY_API_BASE + '/gamePublicApi?action=' + rgEncode(action);
+  for (var key in params) {
+    if (params.hasOwnProperty(key) && params[key] !== undefined && params[key] !== null && params[key] !== '') {
+      url += '&' + key + '=' + rgEncode(params[key]);
+    }
+  }
+  return url;
+}
+
+
+function roleGalleryReadCache(allowExpired) {
+  try {
+    var raw = localStorage.getItem(ROLE_GALLERY_CACHE_KEY);
+    if (!raw) return null;
+    var cache = JSON.parse(raw);
+    if (!cache || !cache.pages || typeof cache.pages !== 'object') return null;
+    if (parseInt(cache.pageSize || 0, 10) !== ROLE_GALLERY_PAGE_SIZE) return null;
+    var age = Date.now() - (parseInt(cache.time || 0, 10) || 0);
+    if (!allowExpired && age > ROLE_GALLERY_CACHE_TTL) return null;
+    return cache;
+  } catch (e) {
+    return null;
+  }
+}
+
+function roleGalleryCreateEmptyCache() {
+  return {
+    time: Date.now(),
+    pageSize: ROLE_GALLERY_PAGE_SIZE,
+    pages: {}
+  };
+}
+
+function roleGalleryGetCachedPage(page, allowExpired) {
+  var cache = roleGalleryReadCache(allowExpired);
+  if (!cache || !cache.pages) return null;
+  var list = cache.pages[String(page)];
+  if (Object.prototype.toString.call(list) !== '[object Array]') return null;
+  return list;
+}
+
+function roleGallerySaveCachePage(page, list) {
+  try {
+    var cache = roleGalleryReadCache(true) || roleGalleryCreateEmptyCache();
+    if (!cache.pages || typeof cache.pages !== 'object') cache.pages = {};
+    cache.time = Date.now();
+    cache.pageSize = ROLE_GALLERY_PAGE_SIZE;
+    cache.pages[String(page)] = list || [];
+    localStorage.setItem(ROLE_GALLERY_CACHE_KEY, JSON.stringify(cache));
+  } catch (e) {
+    // 缓存失败不影响角色广场使用
+  }
+}
+
+function roleGalleryClearCache() {
+  try {
+    localStorage.removeItem(ROLE_GALLERY_CACHE_KEY);
+  } catch (e) {}
+}
+
+function roleGalleryBuildItemsFromCache(cache) {
+  var items = [];
+  var lastPage = 0;
+  var hasMore = false;
+  if (!cache || !cache.pages) {
+    return { items: items, lastPage: 0, hasMore: false };
+  }
+  for (var page = 1; page <= ROLE_GALLERY_MAX_CACHE_PAGES; page++) {
+    var list = cache.pages[String(page)];
+    if (Object.prototype.toString.call(list) !== '[object Array]') {
+      break;
+    }
+    for (var i = 0; i < list.length; i++) items.push(list[i]);
+    lastPage = page;
+    if (list.length < ROLE_GALLERY_PAGE_SIZE) {
+      hasMore = false;
+      break;
+    }
+    hasMore = page < ROLE_GALLERY_MAX_CACHE_PAGES;
+  }
+  return { items: items, lastPage: lastPage, hasMore: hasMore };
+}
+
+function roleGalleryUseCache(cache) {
+  if (!cache) return false;
+  var built = roleGalleryBuildItemsFromCache(cache);
+  if (!built.items.length) return false;
+  roleGalleryItems = built.items;
+  roleGalleryPage = built.lastPage || 1;
+  roleGalleryHasMore = !!built.hasMore;
+  renderRoleGalleryItems();
+  return true;
+}
+
+function roleGalleryUpdateCachedLike(id, newLikeCount) {
+  try {
+    var cache = roleGalleryReadCache(true);
+    if (!cache || !cache.pages) return;
+    for (var pageKey in cache.pages) {
+      if (!cache.pages.hasOwnProperty(pageKey)) continue;
+      var list = cache.pages[pageKey];
+      if (Object.prototype.toString.call(list) !== '[object Array]') continue;
+      for (var i = 0; i < list.length; i++) {
+        var item = list[i];
+        var itemId = item && (item._id || item.id || '');
+        if (itemId === id) {
+          item.likeCount = newLikeCount;
+        }
+      }
+    }
+    localStorage.setItem(ROLE_GALLERY_CACHE_KEY, JSON.stringify(cache));
+  } catch (e) {}
+}
+
+function updateRoleGalleryMoreButton() {
+  var moreBtn = document.getElementById('role-gallery-more');
+  if (!moreBtn) return;
+  if (roleGalleryHasMore && roleGalleryReachedBottom && roleGalleryItems.length) {
+    moreBtn.style.display = 'block';
+    moreBtn.textContent = roleGalleryLoading ? '加载中...' : '加载更多';
+  } else {
+    moreBtn.style.display = 'none';
+  }
+}
+
+function bindRoleGalleryScrollHint() {
+  var listEl = document.getElementById('role-gallery-list');
+  if (!listEl || listEl._roleGalleryScrollBound) return;
+  listEl._roleGalleryScrollBound = true;
+  listEl.addEventListener('scroll', function() {
+    if (!roleGalleryItems.length) return;
+    var nearBottom = listEl.scrollTop + listEl.clientHeight >= listEl.scrollHeight - 24;
+    if (nearBottom) {
+      roleGalleryReachedBottom = true;
+      updateRoleGalleryMoreButton();
+    }
+  });
+}
+
+function roleGalleryParseJsonText(text) {
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new Error('返回不是JSON: ' + String(text).substr(0, 60));
+  }
+}
+
+function roleGalleryAppendNoCache(url) {
+  var sep = url.indexOf('?') >= 0 ? '&' : '?';
+  return url + sep + '_t=' + Date.now();
+}
+
+function roleGalleryFetchJsonByXhr(url) {
+  return new Promise(function(resolve, reject) {
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', roleGalleryAppendNoCache(url), true);
+      xhr.timeout = 10000;
+      xhr.onreadystatechange = function() {
+        if (xhr.readyState === 4) {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try {
+              resolve(roleGalleryParseJsonText(xhr.responseText));
+            } catch (e) {
+              reject(e);
+            }
+          } else {
+            reject(new Error('XHR HTTP ' + xhr.status));
+          }
+        }
+      };
+      xhr.onerror = function() { reject(new Error('XHR网络失败')); };
+      xhr.ontimeout = function() { reject(new Error('XHR请求超时')); };
+      xhr.send();
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function roleGalleryFetchJson(url) {
+  var requestUrl = roleGalleryAppendNoCache(url);
+  if (typeof fetch !== 'function') {
+    return roleGalleryFetchJsonByXhr(url);
+  }
+  return fetch(requestUrl, { method: 'GET', cache: 'no-store', credentials: 'omit' }).then(function(response) {
+    if (!response.ok) {
+      throw new Error('HTTP ' + response.status);
+    }
+    return response.text().then(function(text) {
+      return roleGalleryParseJsonText(text);
+    });
+  }).catch(function(fetchError) {
+    console.warn('角色广场 fetch 失败，尝试 XHR:', fetchError);
+    return roleGalleryFetchJsonByXhr(url).catch(function(xhrError) {
+      var msg = fetchError && fetchError.message ? fetchError.message : 'fetch失败';
+      var xhrMsg = xhrError && xhrError.message ? xhrError.message : 'XHR失败';
+      throw new Error(msg + ' / ' + xhrMsg);
+    });
+  });
+}
+
+function isRoleGallerySubmitOk(res) {
+  // 有些通用接口写入成功后只返回 data/_id/id，或没有标准 success 字段。
+  // 只要请求没有网络/HTTP/JSON异常，且没有明确失败字段，就认为投稿已送达后台。
+  if (!res) return true;
+  if (res.success === false || res.ok === false) return false;
+  if (res.code !== undefined && res.code !== 0 && res.code !== '0') return false;
+  if (res.errCode !== undefined && res.errCode !== 0 && res.errCode !== '0') return false;
+  if (res.error || res.errMsg || res.message === 'error') return false;
+  return true;
+}
+
+function roleGalleryParseUploadJsonText(text) {
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new Error('上传接口返回不是JSON');
+  }
+}
+
+function roleGalleryUploadDataUrlToCloudBase(shareCode, imageType, dataUrl) {
+  return new Promise(function(resolve, reject) {
+    if (!dataUrl || typeof dataUrl !== 'string' || dataUrl.indexOf('data:') !== 0) {
+      reject(new Error('图片数据为空'));
+      return;
+    }
+
+    var payload = {
+      shareCode: shareCode,
+      imageType: imageType,
+      imageData: dataUrl
+    };
+
+    function handleUploadResult(data) {
+      if (!data || data.success === false) {
+        reject(new Error(data && data.message ? data.message : 'CloudBase云存储上传失败'));
+        return;
+      }
+      var url = data.imageUrl || data.url || data.tempFileURL || '';
+      if (!url) {
+        reject(new Error('CloudBase云存储未返回图片链接'));
+        return;
+      }
+      resolve(url);
+    }
+
+    if (typeof fetch === 'function') {
+      fetch(ROLE_GALLERY_UPLOAD_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        cache: 'no-store',
+        credentials: 'omit'
+      }).then(function(response) {
+        if (!response.ok) {
+          throw new Error('上传接口HTTP ' + response.status);
+        }
+        return response.text();
+      }).then(function(text) {
+        handleUploadResult(roleGalleryParseUploadJsonText(text));
+      }).catch(function(fetchError) {
+        console.warn('CloudBase云存储 fetch 上传失败，尝试 XHR:', fetchError);
+        roleGalleryUploadDataUrlToCloudBaseByXhr(payload).then(resolve).catch(function(xhrError) {
+          var msg = fetchError && fetchError.message ? fetchError.message : 'fetch上传失败';
+          var xhrMsg = xhrError && xhrError.message ? xhrError.message : 'XHR上传失败';
+          reject(new Error(msg + ' / ' + xhrMsg));
+        });
+      });
+    } else {
+      roleGalleryUploadDataUrlToCloudBaseByXhr(payload).then(resolve).catch(reject);
+    }
+  });
+}
+
+function roleGalleryUploadDataUrlToCloudBaseByXhr(payload) {
+  return new Promise(function(resolve, reject) {
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', ROLE_GALLERY_UPLOAD_API, true);
+      xhr.timeout = 20000;
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.onreadystatechange = function() {
+        if (xhr.readyState === 4) {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try {
+              var data = roleGalleryParseUploadJsonText(xhr.responseText);
+              if (!data || data.success === false) {
+                reject(new Error(data && data.message ? data.message : 'CloudBase云存储上传失败'));
+                return;
+              }
+              var url = data.imageUrl || data.url || data.tempFileURL || '';
+              if (!url) {
+                reject(new Error('CloudBase云存储未返回图片链接'));
+                return;
+              }
+              resolve(url);
+            } catch (e) {
+              reject(e);
+            }
+          } else {
+            reject(new Error('XHR上传HTTP ' + xhr.status));
+          }
+        }
+      };
+      xhr.onerror = function() { reject(new Error('XHR上传网络失败')); };
+      xhr.ontimeout = function() { reject(new Error('XHR上传超时')); };
+      xhr.send(JSON.stringify(payload));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function roleGalleryUploadPreviewImages(shareCode, images) {
+  var result = { imageUrl: '', imageUrl2: '', imageUrl3: '' };
+  if (!images) return Promise.resolve(result);
+
+  var list = [
+    { key: 'idle', field: 'imageUrl', imageType: 'idle' },
+    { key: 'attack', field: 'imageUrl2', imageType: 'attack' },
+    { key: 'bullet', field: 'imageUrl3', imageType: 'bullet' }
+  ];
+
+  var chain = Promise.resolve();
+  list.forEach(function(item) {
+    chain = chain.then(function() {
+      var dataUrl = images[item.key];
+      if (!dataUrl || typeof dataUrl !== 'string' || dataUrl.indexOf('data:') !== 0) return null;
+      return roleGalleryUploadDataUrlToCloudBase(shareCode, item.imageType, dataUrl).then(function(url) {
+        result[item.field] = url;
+      }).catch(function(error) {
+        console.warn('角色广场预览图上传到CloudBase云存储失败，继续尝试后续图片:', error);
+      });
+    });
+  });
+
+  return chain.then(function() { return result; });
+}
+
+function submitCustomRoleToRoleGallery(shareCode, charData) {
+  return new Promise(function(resolve) {
+    try {
+      if (!shareCode || !charData) {
+        resolve(false);
+        return;
+      }
+      roleGalleryUploadPreviewImages(shareCode, charData.images).then(function(imgs) {
+        var firstImage = imgs.imageUrl || '';
+        if (!firstImage) {
+          throw new Error('角色广场投稿缺少CloudBase云存储封面图');
+        }
+        var galleryImages = [];
+        if (firstImage) galleryImages.push(firstImage);
+        if (imgs.imageUrl2) galleryImages.push(imgs.imageUrl2);
+        if (imgs.imageUrl3) galleryImages.push(imgs.imageUrl3);
+
+        var params = {
+          gameId: ROLE_GALLERY_GAME_ID,
+          itemType: ROLE_GALLERY_ITEM_TYPE,
+          shareCode: shareCode,
+          title: charData.name || '自制角色',
+          imageUrl: firstImage,
+          imageUrl2: imgs.imageUrl2,
+          imageUrl3: imgs.imageUrl3,
+          // 兼容后台不同字段读取方式：单字段、第二/第三图字段、数组字段都传。
+          // 注意这里传的是 CloudBase 云存储图片 URL 数组，不传 base64，避免 GET 参数过长。
+          images: JSON.stringify(galleryImages),
+          extraImages: JSON.stringify(galleryImages),
+          authorId: getRoleGalleryVisitorId(),
+          authorName: getRoleGalleryAuthorName(),
+          allowRemix: 1
+        };
+        var url = roleGalleryBuildUrl('submitGalleryWork', params);
+        return roleGalleryFetchJson(url);
+      }).then(function(res) {
+        var ok = isRoleGallerySubmitOk(res);
+        if (ok) {
+          if (typeof showToast === 'function') showToast('角色已提交，审核通过后会展示在角色广场');
+          var tipEl = document.querySelector ? document.querySelector('.share-tip') : null;
+          if (tipEl) tipEl.textContent = '分享码已生成！角色已提交，审核通过后会展示在角色广场';
+          resolve(true);
+        } else {
+          console.warn('角色广场投稿返回异常', res);
+          resolve(false);
+        }
+      }).catch(function(error) {
+        console.warn('角色广场投稿失败，不影响原分享功能:', error);
+        resolve(false);
+      });
+    } catch (e) {
+      console.warn('角色广场投稿异常，不影响原分享功能:', e);
+      resolve(false);
+    }
+  });
+}
+
+function openRoleGallery(forceRefresh) {
+  var modal = document.getElementById('contribute-modal');
+  if (modal) modal.classList.add('show');
+  roleGalleryReachedBottom = false;
+  bindRoleGalleryScrollHint();
+  updateRoleGalleryMoreButton();
+
+  var statusEl = document.getElementById('role-gallery-status');
+  if (statusEl) statusEl.textContent = '';
+
+  if (forceRefresh) {
+    roleGalleryClearCache();
+  } else {
+    var cache = roleGalleryReadCache(false);
+    if (roleGalleryUseCache(cache)) {
+      return;
+    }
+  }
+
+  roleGalleryPage = 1;
+  roleGalleryHasMore = true;
+  roleGalleryItems = [];
+  renderRoleGalleryState('loading', '正在加载角色广场...');
+  fetchRoleGalleryPage(1, false);
+}
+
+function closeRoleGallery() {
+  var modal = document.getElementById('contribute-modal');
+  if (modal) modal.classList.remove('show');
+}
+
+function renderRoleGalleryState(type, text) {
+  var list = document.getElementById('role-gallery-list');
+  var moreBtn = document.getElementById('role-gallery-more');
+  if (moreBtn) moreBtn.style.display = 'none';
+  if (!list) return;
+  if (type === 'loading') {
+    list.innerHTML = '<div class="role-gallery-state">' + text + '</div>';
+  } else if (type === 'empty') {
+    list.innerHTML = '<div class="role-gallery-state"><div class="role-gallery-empty-icon">🎭</div><div>' + text + '</div></div>';
+  } else if (type === 'error') {
+    var msg = text || '加载失败，请稍后再试';
+    list.innerHTML = '<div class="role-gallery-state"><div>' + escapeRoleGalleryText(msg) + '</div><button class="role-gallery-retry" onclick="openRoleGallery()">重新加载</button></div>';
+  }
+}
+
+function normalizeRoleGalleryList(res) {
+  if (!res) return [];
+  if (res.data && res.data.list && Object.prototype.toString.call(res.data.list) === '[object Array]') return res.data.list;
+  if (res.list && Object.prototype.toString.call(res.list) === '[object Array]') return res.list;
+  if (res.data && Object.prototype.toString.call(res.data) === '[object Array]') return res.data;
+  if (res.result && res.result.list && Object.prototype.toString.call(res.result.list) === '[object Array]') return res.result.list;
+  return [];
+}
+
+function fetchRoleGalleryPage(page, append) {
+  if (roleGalleryLoading) return;
+
+  if (page > ROLE_GALLERY_MAX_CACHE_PAGES) {
+    roleGalleryHasMore = false;
+    updateRoleGalleryMoreButton();
+    if (typeof showToast === 'function') showToast('没有更多了');
+    return;
+  }
+
+  var cachedPage = roleGalleryGetCachedPage(page, false);
+  if (cachedPage) {
+    if (append) {
+      roleGalleryItems = roleGalleryItems.concat(cachedPage);
+      roleGalleryReachedBottom = false;
+    } else {
+      roleGalleryItems = cachedPage;
+    }
+    roleGalleryPage = page;
+    roleGalleryHasMore = page < ROLE_GALLERY_MAX_CACHE_PAGES && cachedPage.length >= ROLE_GALLERY_PAGE_SIZE;
+    renderRoleGalleryItems();
+    return;
+  }
+
+  roleGalleryLoading = true;
+  var moreBtn = document.getElementById('role-gallery-more');
+  if (moreBtn && moreBtn.style.display !== 'none') moreBtn.textContent = '加载中...';
+
+  var url = roleGalleryBuildUrl('getUgcList', {
+    gameId: ROLE_GALLERY_GAME_ID,
+    itemType: ROLE_GALLERY_ITEM_TYPE,
+    page: page,
+    pageSize: ROLE_GALLERY_PAGE_SIZE
+  });
+
+  roleGalleryFetchJson(url).then(function(res) {
+    var list = normalizeRoleGalleryList(res);
+    var onlineList = [];
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i].status || list[i].status === 'online') onlineList.push(list[i]);
+    }
+    if (append) {
+      roleGalleryItems = roleGalleryItems.concat(onlineList);
+      roleGalleryReachedBottom = false;
+    } else {
+      roleGalleryItems = onlineList;
+    }
+    roleGalleryHasMore = page < ROLE_GALLERY_MAX_CACHE_PAGES && list.length >= ROLE_GALLERY_PAGE_SIZE;
+    roleGalleryPage = page;
+    roleGallerySaveCachePage(page, onlineList);
+    renderRoleGalleryItems();
+  }).catch(function(error) {
+    console.warn('角色广场读取失败:', error);
+    var msg = '加载失败，请稍后再试';
+    if (error && error.message) msg = '加载失败：' + error.message;
+    if (!append) {
+      var expiredCache = roleGalleryReadCache(true);
+      if (roleGalleryUseCache(expiredCache)) {
+        return;
+      }
+      msg += '<br><span style="font-size:12px;opacity:.75;">可以先用浏览器打开接口测试；如果浏览器能打开但游戏内失败，通常是平台 WebView 跨域/网络拦截。</span>';
+      renderRoleGalleryState('error', msg);
+    } else {
+      if (typeof showToast === 'function') showToast('加载更多失败，请稍后再试');
+    }
+  }).then(function() {
+    roleGalleryLoading = false;
+    updateRoleGalleryMoreButton();
+  });
+}
+
+function escapeRoleGalleryText(text) {
+  text = text === undefined || text === null ? '' : String(text);
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function renderRoleGalleryItems() {
+  var listEl = document.getElementById('role-gallery-list');
+  var moreBtn = document.getElementById('role-gallery-more');
+  if (!listEl) return;
+  if (!roleGalleryItems.length) {
+    renderRoleGalleryState('empty', '暂时还没有上线角色，投稿审核通过后会展示在这里');
+    if (moreBtn) moreBtn.style.display = 'none';
+    return;
+  }
+
+  var html = '';
+  for (var i = 0; i < roleGalleryItems.length; i++) {
+    var item = roleGalleryItems[i];
+    var id = item._id || item.id || '';
+    var title = item.title || item.name || '自制角色';
+    var author = item.authorName || item.author || '匿名作者';
+    var img = item.imageUrl || item.cover || item.coverUrl || '';
+    var likeCount = parseInt(item.likeCount || item.likes || 0, 10) || 0;
+    var shareCode = item.shareCode || item.itemId || '';
+    var liked = localStorage.getItem('liked_custom_role_' + id) === '1';
+
+    html += '<div class="role-gallery-item" data-index="' + i + '">';
+    html += '<div class="role-gallery-cover">';
+    if (img) {
+      html += '<img src="' + escapeRoleGalleryText(img) + '" alt="' + escapeRoleGalleryText(title) + '">';
+    } else {
+      html += '<div class="role-gallery-cover-placeholder">?</div>';
+    }
+    html += '</div>';
+    html += '<div class="role-gallery-card-title">' + escapeRoleGalleryText(title) + '</div>';
+    html += '<div class="role-gallery-card-author">作者：' + escapeRoleGalleryText(author) + '</div>';
+    html += '<div class="role-gallery-card-actions">';
+    html += '<button class="role-gallery-like-btn' + (liked ? ' liked' : '') + '" data-id="' + escapeRoleGalleryText(id) + '" data-index="' + i + '">♥ <span>' + likeCount + '</span></button>';
+    html += '<button class="role-gallery-import-btn" data-code="' + escapeRoleGalleryText(shareCode) + '">导入</button>';
+    html += '</div>';
+    html += '</div>';
+  }
+  listEl.innerHTML = html;
+  updateRoleGalleryMoreButton();
+}
+
+function likeRoleGalleryItem(id, index) {
+  if (!id) {
+    if (typeof showToast === 'function') showToast('点赞失败，请稍后再试');
+    return;
+  }
+  var key = 'liked_custom_role_' + id;
+  if (localStorage.getItem(key) === '1') {
+    if (typeof showToast === 'function') showToast('已经点过啦');
+    return;
+  }
+  var url = roleGalleryBuildUrl('likeUgc', { id: id });
+  roleGalleryFetchJson(url).then(function() {
+    localStorage.setItem(key, '1');
+    if (roleGalleryItems[index]) {
+      roleGalleryItems[index].likeCount = (parseInt(roleGalleryItems[index].likeCount || 0, 10) || 0) + 1;
+      roleGalleryUpdateCachedLike(id, roleGalleryItems[index].likeCount);
+    }
+    renderRoleGalleryItems();
+    if (typeof showToast === 'function') showToast('点赞成功');
+  }).catch(function(error) {
+    console.warn('角色点赞失败:', error);
+    if (typeof showToast === 'function') showToast('点赞失败，请稍后再试');
+  });
+}
+
+function importRoleGalleryItem(shareCode) {
+  var statusEl = document.getElementById('role-gallery-status');
+  if (!shareCode) {
+    if (typeof showToast === 'function') showToast('导入失败，请稍后再试');
+    return;
+  }
+  if (typeof canImportCustomCharacter === 'function' && !canImportCustomCharacter(statusEl)) {
+    return;
+  }
+  if (statusEl) statusEl.textContent = '正在导入角色...';
+  try {
+    if (typeof importFromOSS === 'function') {
+      var galleryImportStatus = {
+        _text: '',
+        set textContent(value) {
+          this._text = value || '';
+          if (!statusEl) return;
+          var msg = String(this._text);
+          if (msg.indexOf('分享码') >= 0 || msg.indexOf('shareCode') >= 0) {
+            statusEl.textContent = '导入失败，请稍后再试';
+          } else if (msg.indexOf('正在从云端获取') >= 0) {
+            statusEl.textContent = '正在导入角色...';
+          } else {
+            statusEl.textContent = msg;
+          }
+        },
+        get textContent() {
+          return this._text;
+        }
+      };
+      var importResult = importFromOSS(shareCode, galleryImportStatus);
+      if (importResult && typeof importResult.then === 'function') {
+        importResult.then(function(importedChar) {
+          if (importedChar) {
+            if (statusEl) statusEl.textContent = '导入成功';
+            setTimeout(function() {
+              if (statusEl && statusEl.textContent === '导入成功') {
+                statusEl.textContent = '';
+              }
+            }, 1500);
+          } else if (statusEl && statusEl.textContent === '正在导入角色...') {
+            statusEl.textContent = '导入失败，请稍后再试';
+          }
+        });
+      }
+    } else {
+      throw new Error('导入函数不存在');
+    }
+  } catch (e) {
+    console.warn('角色广场导入失败:', e);
+    if (statusEl) statusEl.textContent = '';
+    if (typeof showToast === 'function') showToast('导入失败，请稍后再试');
+  }
+}
+
+// 事件委托，兼容动态渲染卡片
+document.addEventListener('click', function(e) {
+  var target = e.target;
+  while (target && target !== document) {
+    if (target.id === 'role-gallery-more') {
+      if (roleGalleryHasMore) fetchRoleGalleryPage(roleGalleryPage + 1, true);
+      return;
+    }
+    if (target.className && String(target.className).indexOf('role-gallery-like-btn') >= 0) {
+      likeRoleGalleryItem(target.getAttribute('data-id'), parseInt(target.getAttribute('data-index'), 10) || 0);
+      return;
+    }
+    if (target.className && String(target.className).indexOf('role-gallery-import-btn') >= 0) {
+      importRoleGalleryItem(target.getAttribute('data-code'));
+      return;
+    }
+    target = target.parentNode;
+  }
+});

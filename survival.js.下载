@@ -1,0 +1,1597 @@
+// 生存模式 V1 - 类吸血鬼幸存者玩法
+// 约束：使用 var / 普通函数，避免新语法影响安卓 8 WebView。
+
+var SURVIVAL_CONFIG = {
+  hero: {
+    id: 'drunk',
+    hp: 1000,
+    atk: 50,
+    cooldown: 1000,
+    range: 500,
+    critChance: 25,
+    moveSpeed: 3.2,
+    bulletSpeed: 10
+  },
+  world: {
+    width: 3200,
+    height: 1800,
+    background: '#87CEEB'
+  },
+  camera: {
+    // 生存模式逻辑视口高度：统一世界视野尺度。
+    // 统一逻辑视口高度，保证不同横屏分辨率下视野接近。
+    viewHeight: 600
+  },
+  expTable: [0, 10, 30, 80, 150, 250, 370, 500],
+  drops: {
+    expValue: 10,
+    pickupRadius: 42,
+    healChance: 0.05,
+    healPercent: 0.10,
+    maxDrops: 400,
+    healTtl: 30
+  },
+  performance: {
+    maxEnemies: 100,
+    maxProjectiles: 100,
+    maxFloatingTexts: 80,
+    maxEffects: 120
+  },
+  enemyProjectileSpeedScale: 0.5,
+  spawn: {
+    maxEnemies: 100,
+    baseInterval: 1,
+    firstMinuteInterval: 2,
+    minInterval: 1,
+    intervalReducePerMinute: 0,
+    baseHpScale: 0.1,
+    hpScalePerMinute: 0.1,
+    baseAtkScale: 1,
+    atkScalePerMinute: 0.1,
+    minDistanceFromHero: 520,
+    maxDistanceFromHero: 760,
+    firstSpawnCount: 1
+  },
+  score: {
+    timeMultiplier: 2,
+    killScore: 10
+  },
+  waves: [
+    { time: 0, ids: ['worker', 'cardmaster', 'boxer', 'hattrick'] },
+    { time: 60, ids: ['beggar', 'undead', 'cowboy', 'angry'] },
+    { time: 180, ids: ['witch', 'sleepy', 'spartan', 'lumberjack'] },
+    { time: 300, ids: ['chainsaw', 'boss', 'tennis', 'ghost', 'chef'] }
+  ]
+};
+
+var SURVIVAL_SKILLS = [
+  {
+    id: 'tap_dance',
+    name: '踢踏舞',
+    maxLevel: 1,
+    desc: ['每次攻击后移动速度+1%，最多200层；被命中后重置。']
+  },
+  {
+    id: 'double_shot',
+    name: '双发快射',
+    maxLevel: 2,
+    desc: ['每次攻击额外向目标方向丢出1个酒瓶。', '每次攻击额外向目标方向丢出2个酒瓶。']
+  },
+  {
+    id: 'pierce_bottle',
+    name: '一箭双雕',
+    maxLevel: 1,
+    desc: ['酒瓶可以额外穿透1个敌人。']
+  },
+  {
+    id: 'extra_angles',
+    name: '多此一举',
+    maxLevel: 4,
+    desc: ['额外发射+30°酒瓶。', '额外发射+30°、-30°酒瓶。', '额外发射+30°、-30°、+60°酒瓶。', '额外发射+30°、-30°、+60°、-60°酒瓶。']
+  },
+  {
+    id: 'vintage_brew',
+    name: '古式佳酿',
+    maxLevel: 1,
+    desc: ['每次攻击回复2点生命值，不受额外酒瓶数量影响。']
+  },
+  {
+    id: 'soul_devour',
+    name: '吞噬灵魂',
+    maxLevel: 1,
+    desc: ['每击杀1个敌人，本局攻击力+1。']
+  },
+  {
+    id: 'deadeye',
+    name: '弹无虚发',
+    maxLevel: 1,
+    desc: ['酒瓶飞行速度+100%。']
+  },
+  {
+    id: 'frozen_brew',
+    name: '雪域琼酿',
+    maxLevel: 1,
+    desc: ['酒瓶命中后使敌人移动速度降低20%，持续1秒，可刷新，不叠加。']
+  },
+  {
+    id: 'explosive_bottle',
+    name: '爆裂酒瓶',
+    maxLevel: 4,
+    desc: ['命中后造成半径25的范围伤害，伤害为子弹伤害50%。', '爆裂半径提升至50。', '爆裂半径提升至75。', '爆裂半径提升至100。']
+  },
+  {
+    id: 'meditation_power',
+    name: '沉思之力',
+    maxLevel: 5,
+    desc: ['可捕获最多4个敌方远程子弹并绕身旋转。', '捕获上限提升至8个。', '捕获上限提升至12个。', '捕获上限提升至16个。', '捕获上限提升至20个。']
+  },
+  {
+    id: 'orbit_radius',
+    name: '兜兜转转',
+    maxLevel: 2,
+    requires: ['meditation_power'],
+    desc: ['捕获子弹绕圈半径+100。', '捕获子弹绕圈半径+200。']
+  },
+  {
+    id: 'summon_minion',
+    name: '召唤小弟',
+    maxLevel: 5,
+    desc: ['每10秒召唤1个小弟。', '召唤间隔缩短至8秒。', '召唤间隔缩短至6秒。', '召唤间隔缩短至4秒。', '召唤间隔缩短至2秒。']
+  },
+  {
+    id: 'servant_master',
+    name: '仆从大师',
+    maxLevel: 1,
+    requires: ['summon_minion'],
+    desc: ['召唤物生命值和体型提升50%。']
+  },
+  {
+    id: 'sacrifice_explode',
+    name: '玉石俱焚',
+    maxLevel: 1,
+    requires: ['summon_minion'],
+    desc: ['召唤物死亡时造成100半径爆炸，伤害等于召唤物攻击力。']
+  },
+  {
+    id: 'gatherer_minion',
+    name: '寻寻觅觅',
+    maxLevel: 1,
+    requires: ['summon_minion'],
+    desc: ['召唤物可以帮忙拾取经验球。']
+  },
+  {
+    id: 'enemy_to_friend',
+    name: '化敌为友',
+    maxLevel: 1,
+    requires: ['summon_minion'],
+    desc: ['小弟击败敌人后，在敌人位置召唤新的小弟。']
+  }
+];
+
+function getSurvivalSkillConfig(id) {
+  for (var i = 0; i < SURVIVAL_SKILLS.length; i++) {
+    if (SURVIVAL_SKILLS[i].id === id) return SURVIVAL_SKILLS[i];
+  }
+  return null;
+}
+
+function getSurvivalSkillLevel(id) {
+  return survivalState.skills[id] || 0;
+}
+
+function hasSurvivalSkill(id) {
+  return getSurvivalSkillLevel(id) > 0;
+}
+
+
+var survivalState = {
+  active: false,
+  hero: null,
+  elapsed: 0,
+  kills: 0,
+  score: 0,
+  level: 1,
+  exp: 0,
+  nextExp: 50,
+  spawnTimer: 0,
+  drops: [],
+  cameraX: 0,
+  cameraY: 0,
+  width: 0,
+  height: 0,
+  viewWidth: 0,
+  viewHeight: 0,
+  viewScale: 1,
+  resultShown: false,
+  joystick: { active: false, id: null, x: 0, y: 0, dx: 0, dy: 0 },
+  keys: {},
+  skills: {},
+  skillChoices: [],
+  pendingLevelUps: 0,
+  tapDanceStacks: 0,
+  soulAtkBonus: 0,
+  lastHeroHp: 0,
+  delayedShots: [],
+  summonTimer: 0,
+  meditationResetTimer: 0,
+  lastCapturedBulletCount: 0
+};
+
+var survivalCanvas = null;
+var survivalCtx = null;
+
+function survivalCloneType(base, scale, isHero, atkScale) {
+  var t = {};
+  var k;
+  for (k in base) {
+    if (base.hasOwnProperty(k)) t[k] = base[k];
+  }
+  if (isHero) {
+    t.hp = SURVIVAL_CONFIG.hero.hp;
+    t.atk = SURVIVAL_CONFIG.hero.atk;
+    t.cooldown = SURVIVAL_CONFIG.hero.cooldown;
+    t.range = SURVIVAL_CONFIG.hero.range;
+    t.critChance = SURVIVAL_CONFIG.hero.critChance;
+    t.speed = SURVIVAL_CONFIG.hero.moveSpeed;
+    t.skillBlocks = [];
+  } else {
+    var hpScale = scale;
+    var attackScale = typeof atkScale === 'number' ? atkScale : scale;
+    t.hp = Math.max(1, Math.floor((base.hp || 100) * hpScale));
+    t.atk = Math.max(1, Math.floor((base.atk || 10) * attackScale));
+  }
+  return t;
+}
+
+function survivalGetNextExp(level) {
+  var table = SURVIVAL_CONFIG.expTable;
+  if (level < table.length) return table[level];
+  
+  var extra = level - (table.length - 1);
+  var value = table[table.length - 1];
+  var step = 130;
+  for (var i = 1; i <= extra; i++) {
+    step += 10;
+    value += step;
+  }
+  return value;
+}
+
+function enterSurvivalMode() {
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.classList.remove('show');
+    modeSelect.style.display = 'none';
+  }
+  hideOtherModeRootsForSurvival();
+  var root = document.getElementById('survival-mode');
+  if (root) {
+    root.style.display = 'block';
+    root.classList.add('show');
+  }
+  startSurvivalGame();
+}
+
+function hideOtherModeRootsForSurvival() {
+  // survival-mode 在当前页面结构里是 game-container 的子节点，
+  // 不能把 game-container 隐藏，否则会只剩 body 蓝色背景。
+  var gameContainer = document.getElementById('game-container');
+  if (gameContainer) {
+    gameContainer.classList.add('show');
+    gameContainer.style.display = 'flex';
+  }
+  var ids = ['faction-mode', 'classic-mode', 'pve-mode', 'pvp-mode', 'custom-mode'];
+  for (var i = 0; i < ids.length; i++) {
+    var el = document.getElementById(ids[i]);
+    if (el) {
+      el.classList.remove('show');
+      el.style.display = 'none';
+    }
+  }
+}
+
+function startSurvivalGame() {
+  resetGame();
+  currentGameMode = 'survival';
+  paused = false;
+  survivalCanvas = document.getElementById('survival-canvas');
+  survivalCtx = survivalCanvas ? survivalCanvas.getContext('2d') : null;
+  resizeSurvivalCanvas();
+  survivalState.active = true;
+  survivalState.elapsed = 0;
+  survivalState.kills = 0;
+  survivalState.score = 0;
+  survivalState.level = 1;
+  survivalState.exp = 0;
+  survivalState.nextExp = survivalGetNextExp(1);
+  survivalState.spawnTimer = 0;
+  survivalState.drops = [];
+  survivalState.resultShown = false;
+  survivalState.skills = {};
+  survivalState.skillChoices = [];
+  survivalState.pendingLevelUps = 0;
+  survivalState.tapDanceStacks = 0;
+  survivalState.soulAtkBonus = 0;
+  survivalState.lastHeroHp = SURVIVAL_CONFIG.hero.hp;
+  survivalState.delayedShots = [];
+  survivalState.summonTimer = 0;
+  survivalState.meditationResetTimer = 0;
+  survivalState.lastCapturedBulletCount = 0;
+  survivalState.joystick.active = false;
+  survivalState.joystick.id = null;
+  survivalState.joystick.dx = 0;
+  survivalState.joystick.dy = 0;
+  closeSurvivalPanels();
+
+  var base = getCharTypeById('drunk');
+  if (!base) return;
+  var heroType = survivalCloneType(base, 1, true);
+  var hero = new Character(heroType, SURVIVAL_CONFIG.world.width / 2, SURVIVAL_CONFIG.world.height / 2, { faction: 'A' });
+  hero.isSurvivalHero = true;
+  hero.displayName = '啤酒大师';
+  hero.radius = 24;
+  hero.spawnAnim = 0;
+  hero.hp = SURVIVAL_CONFIG.hero.hp;
+  hero.maxHp = SURVIVAL_CONFIG.hero.hp;
+  hero.atk = SURVIVAL_CONFIG.hero.atk;
+  hero.range = SURVIVAL_CONFIG.hero.range;
+  hero.cooldown = SURVIVAL_CONFIG.hero.cooldown;
+  hero.lastAttack = 0;
+  characters.push(hero);
+  survivalState.hero = hero;
+  updateAliveCache();
+  initSpatialGrid();
+  resizeSurvivalCanvas();
+  updateSurvivalCamera();
+
+  for (var i = 0; i < SURVIVAL_CONFIG.spawn.firstSpawnCount; i++) {
+    spawnSurvivalEnemy();
+  }
+  updateAliveCache();
+  updateSpatialGrid();
+  updateSurvivalHud();
+  renderSurvivalMode();
+  showSurvivalNoticePanel();
+}
+
+function getCharTypeById(id) {
+  for (var i = 0; i < CHAR_TYPES.length; i++) {
+    if (CHAR_TYPES[i].id === id) return CHAR_TYPES[i];
+  }
+  return null;
+}
+
+function resizeSurvivalCanvas() {
+  if (!survivalCanvas) survivalCanvas = document.getElementById('survival-canvas');
+  if (!survivalCanvas) return;
+  var area = document.getElementById('survival-game-area');
+  var rect = area ? area.getBoundingClientRect() : { width: window.innerWidth || 1280, height: window.innerHeight || 720 };
+  var dpr = window.devicePixelRatio || 1;
+  var w = Math.max(1, Math.round(rect.width));
+  var h = Math.max(1, Math.round(rect.height));
+  if (survivalCanvas.width !== Math.round(w * dpr) || survivalCanvas.height !== Math.round(h * dpr)) {
+    survivalCanvas.width = Math.round(w * dpr);
+    survivalCanvas.height = Math.round(h * dpr);
+    survivalCanvas.style.width = w + 'px';
+    survivalCanvas.style.height = h + 'px';
+  }
+  survivalState.width = w;
+  survivalState.height = h;
+  updateSurvivalViewportScale(w, h);
+  survivalCtx = survivalCanvas.getContext('2d');
+  survivalCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function updateSurvivalViewportScale(screenW, screenH) {
+  var safeW = Math.max(1, screenW || 1);
+  var safeH = Math.max(1, screenH || 1);
+  var logicalH = SURVIVAL_CONFIG.camera && SURVIVAL_CONFIG.camera.viewHeight ? SURVIVAL_CONFIG.camera.viewHeight : safeH;
+  var aspect = safeW / safeH;
+  survivalState.viewHeight = logicalH;
+  survivalState.viewWidth = logicalH * aspect;
+  survivalState.viewScale = safeH / logicalH;
+}
+
+function updateSurvivalMode(dt, now) {
+  if (!survivalState.active || !survivalState.hero || survivalState.resultShown) return;
+  var hero = survivalState.hero;
+  if (!hero.alive) return;
+  survivalState.elapsed += dt;
+  updateSurvivalHero(dt, now);
+  updateSurvivalDelayedShots(now);
+  updateSurvivalHeroCaptureStats(dt);
+  updateSurvivalSummons(dt);
+  updateSurvivalHeroDamageReset();
+  updateSurvivalDrops(dt);
+  compactSurvivalDrops();
+  updateSurvivalSpawns(dt);
+  updateSurvivalCamera();
+  survivalState.score = Math.floor(survivalState.elapsed * SURVIVAL_CONFIG.score.timeMultiplier + survivalState.kills * SURVIVAL_CONFIG.score.killScore);
+  updateSurvivalHud();
+}
+
+function applySurvivalEnemyProjectileSpeedScale() {
+  if (currentGameMode !== 'survival') return;
+  var scale = (SURVIVAL_CONFIG.enemyProjectileSpeedScale != null) ? SURVIVAL_CONFIG.enemyProjectileSpeedScale : 0.5;
+  if (scale === 1) return;
+  for (var i = 0; i < projectiles.length; i++) {
+    var p = projectiles[i];
+    if (!p || !p.alive || p.survivalEnemySpeedScaled) continue;
+    var owner = p.owner;
+    if (!owner || owner.isSurvivalHero || owner.isSurvivalMinion) continue;
+    if (!(owner.survivalEnemy || owner.faction === 'B')) continue;
+    if (typeof p.speed === 'number') p.speed *= scale;
+    if (typeof p.vx === 'number') p.vx *= scale;
+    if (typeof p.vy === 'number') p.vy *= scale;
+    if (typeof p.baseSpeed === 'number') p.baseSpeed *= scale;
+    p.survivalEnemySpeedScaled = true;
+  }
+}
+
+
+function cleanupSurvivalOffscreenProjectiles() {
+  if (currentGameMode !== 'survival') return;
+  if (!survivalState || !survivalState.active) return;
+  var viewW = survivalState.viewWidth || survivalState.width || 1280;
+  var viewH = survivalState.viewHeight || survivalState.height || 720;
+  var margin = 60;
+  var left = (survivalState.cameraX || 0) - margin;
+  var top = (survivalState.cameraY || 0) - margin;
+  var right = (survivalState.cameraX || 0) + viewW + margin;
+  var bottom = (survivalState.cameraY || 0) + viewH + margin;
+  for (var i = 0; i < projectiles.length; i++) {
+    var p = projectiles[i];
+    if (!p || !p.alive) continue;
+    if (typeof p.x !== 'number' || typeof p.y !== 'number') continue;
+    if (p.x < left || p.x > right || p.y < top || p.y > bottom) {
+      p.alive = false;
+    }
+  }
+}
+
+function updateSurvivalHero(dt, now) {
+  var hero = survivalState.hero;
+  var input = getSurvivalInputVector();
+  var speed = getSurvivalHeroMoveSpeed() * 60 * dt;
+  hero.vx = input.x * speed;
+  hero.vy = input.y * speed;
+  hero.x += hero.vx;
+  hero.y += hero.vy;
+  if (input.x !== 0 || input.y !== 0) hero.facing = Math.atan2(input.y, input.x);
+  clampSurvivalHero();
+  hero.animTimer += dt;
+  if (hero.hitFlash > 0) hero.hitFlash -= dt * 5;
+  if (hero.isAttacking) {
+    hero.attackEndTimer -= dt;
+    if (hero.attackEndTimer <= 0) hero.isAttacking = false;
+  }
+  survivalHeroAutoAttack(now);
+}
+
+function getSurvivalInputVector() {
+  var x = survivalState.joystick.dx || 0;
+  var y = survivalState.joystick.dy || 0;
+  var keys = survivalState.keys;
+  if (keys.left) x -= 1;
+  if (keys.right) x += 1;
+  if (keys.up) y -= 1;
+  if (keys.down) y += 1;
+  var d = Math.sqrt(x * x + y * y);
+  if (d > 1) { x /= d; y /= d; }
+  return { x: x, y: y };
+}
+
+function clampSurvivalHero() {
+  var h = survivalState.hero;
+  var r = h.radius || 20;
+  var w = SURVIVAL_CONFIG.world.width;
+  var hh = SURVIVAL_CONFIG.world.height;
+  if (h.x < r) h.x = r;
+  if (h.x > w - r) h.x = w - r;
+  if (h.y < r * 2 + 18) h.y = r * 2 + 18;
+  if (h.y > hh - r) h.y = hh - r;
+}
+
+function survivalHeroAutoAttack(now) {
+  var hero = survivalState.hero;
+  if (!hero || !hero.alive) return;
+  if (now - hero.lastAttack < SURVIVAL_CONFIG.hero.cooldown) return;
+  var target = null;
+  var best = Infinity;
+  for (var i = 0; i < aliveCharacters.length; i++) {
+    var c = aliveCharacters[i];
+    if (!c || c === hero || !c.alive || c.faction !== 'B') continue;
+    var d = dist(hero.x, hero.y, c.x, c.y);
+    if (d <= SURVIVAL_CONFIG.hero.range && d < best) {
+      best = d;
+      target = c;
+    }
+  }
+  if (!target) return;
+  hero.target = target;
+  hero.facing = Math.atan2(target.y - hero.y, target.x - hero.x);
+  hero.lastAttack = now;
+  hero.isAttacking = true;
+  hero.attackEndTimer = 0.3;
+  var tx = target.x + (target.vx || 0) * 8;
+  var ty = target.y + (target.vy || 0) * 8;
+  var baseAngle = Math.atan2(ty - hero.y, tx - hero.x);
+
+  triggerSurvivalAttackSkills(hero);
+  fireSurvivalBottle(hero, baseAngle, 1);
+
+  var doubleLevel = getSurvivalSkillLevel('double_shot');
+  for (var ds = 0; ds < doubleLevel; ds++) {
+    queueSurvivalBottle(hero, baseAngle, 1, now + (ds + 1) * 200);
+  }
+
+  var angles = getSurvivalExtraAngles();
+  for (var ai = 0; ai < angles.length; ai++) {
+    fireSurvivalBottle(hero, baseAngle + angles[ai] * Math.PI / 180, 1);
+  }
+
+  if (typeof soundManager !== 'undefined' && soundManager && soundManager.play) soundManager.play('drunk_attack');
+}
+
+
+
+function queueSurvivalBottle(hero, angle, damageMultiplier, fireTime) {
+  if (!survivalState.delayedShots) survivalState.delayedShots = [];
+  survivalState.delayedShots.push({
+    hero: hero,
+    angle: angle,
+    damageMultiplier: damageMultiplier || 1,
+    fireTime: fireTime || 0
+  });
+}
+
+function updateSurvivalDelayedShots(now) {
+  if (!survivalState.delayedShots || !survivalState.delayedShots.length) return;
+  var remain = [];
+  for (var i = 0; i < survivalState.delayedShots.length; i++) {
+    var shot = survivalState.delayedShots[i];
+    if (!shot || !shot.hero || !shot.hero.alive) continue;
+    if (now >= shot.fireTime) {
+      fireSurvivalBottle(shot.hero, shot.angle, shot.damageMultiplier);
+    } else {
+      remain.push(shot);
+    }
+  }
+  survivalState.delayedShots = remain;
+}
+
+function updateSurvivalHeroCaptureStats(dt) {
+  var hero = survivalState.hero;
+  if (!hero) return;
+  var level = getSurvivalSkillLevel('meditation_power');
+  if (level > 0) {
+    hero.canCaptureProjectiles = true;
+    hero.captureRadius = 50;
+    hero.maxCapturedBullets = level * 4;
+    hero.survivalOrbitRadius = 50 + getSurvivalSkillLevel('orbit_radius') * 100;
+
+    var capturedCount = hero.capturedBullets ? hero.capturedBullets.length : 0;
+    if (capturedCount > (survivalState.lastCapturedBulletCount || 0)) {
+      // 新捕获子弹后重新开始10秒倒计时。若期间没有子弹被消耗，清空本轮捕获。
+      survivalState.meditationResetTimer = 0;
+    }
+    survivalState.lastCapturedBulletCount = capturedCount;
+
+    if (capturedCount > 0) {
+      survivalState.meditationResetTimer = (survivalState.meditationResetTimer || 0) + (dt || 0);
+      if (survivalState.meditationResetTimer >= 10) {
+        for (var i = 0; i < hero.capturedBullets.length; i++) {
+          if (hero.capturedBullets[i]) hero.capturedBullets[i].alive = false;
+        }
+        hero.capturedBullets = [];
+        survivalState.lastCapturedBulletCount = 0;
+        survivalState.meditationResetTimer = 0;
+        if (typeof floatingTexts !== 'undefined' && typeof FloatingText === 'function') {
+          floatingTexts.push(new FloatingText(hero.x, hero.y - 76, '沉思重置', '#c7f3ff'));
+        }
+      }
+    } else {
+      survivalState.meditationResetTimer = 0;
+    }
+  } else {
+    hero.canCaptureProjectiles = false;
+    hero.maxCapturedBullets = 0;
+    hero.survivalOrbitRadius = 50;
+    survivalState.meditationResetTimer = 0;
+    survivalState.lastCapturedBulletCount = 0;
+    if (hero.capturedBullets && hero.capturedBullets.length) hero.capturedBullets = [];
+  }
+}
+
+function getSurvivalSummonInterval() {
+  var level = getSurvivalSkillLevel('summon_minion');
+  if (level <= 0) return 0;
+  var interval = 12 - level * 2;
+  if (interval < 2) interval = 2;
+  return interval;
+}
+
+function updateSurvivalSummons(dt) {
+  var hero = survivalState.hero;
+  if (!hero || !hero.alive) return;
+  var interval = getSurvivalSummonInterval();
+  if (interval <= 0) return;
+  survivalState.summonTimer += dt;
+  while (survivalState.summonTimer >= interval) {
+    survivalState.summonTimer -= interval;
+    spawnSurvivalHenchman(hero.x, hero.y);
+  }
+}
+
+function getSurvivalMinionCount() {
+  var count = 0;
+  for (var i = 0; i < characters.length; i++) {
+    if (characters[i] && characters[i].alive && characters[i].isSurvivalMinion) count++;
+  }
+  return count;
+}
+
+function spawnSurvivalHenchman(x, y) {
+  var hero = survivalState.hero;
+  if (!hero || !hero.alive) return null;
+  if (getSurvivalMinionCount() >= 60) return null;
+  var base = (typeof SUMMON_TYPES !== 'undefined' && SUMMON_TYPES.henchman) ? SUMMON_TYPES.henchman : getCharTypeById('henchman');
+  if (!base) return null;
+  var type = survivalCloneSimpleType(base);
+  var hp = Math.max(1, Math.floor((hero.maxHp || SURVIVAL_CONFIG.hero.hp) * 0.2));
+  var atk = Math.max(1, Math.floor((hero.atk || SURVIVAL_CONFIG.hero.atk) * 0.2));
+  var radiusScale = 1;
+  if (hasSurvivalSkill('servant_master')) {
+    hp = Math.floor(hp * 1.5);
+    radiusScale = 1.5;
+  }
+  var angle = Math.random() * Math.PI * 2;
+  var r = 58 + Math.random() * 18;
+  var sx = x + Math.cos(angle) * r;
+  var sy = y + Math.sin(angle) * r;
+  var margin = 30;
+  sx = Math.max(margin, Math.min(SURVIVAL_CONFIG.world.width - margin, sx));
+  sy = Math.max(margin, Math.min(SURVIVAL_CONFIG.world.height - margin, sy));
+  var minion = new Character(type, sx, sy, {
+    hp: hp,
+    maxHp: hp,
+    summoner: hero,
+    isSummon: true,
+    faction: hero.faction
+  });
+  minion.atk = atk;
+  minion.displayName = null;
+  minion.spawnAnim = 0;
+  minion.forceDefaultSkin = true;
+  minion.isSurvivalMinion = true;
+  minion.radius = (minion.radius || 20) * radiusScale;
+  minion.survivalBaseRadius = minion.radius;
+  characters.push(minion);
+  updateAliveCache();
+  if (typeof TeleportEffect === 'function') effects.push(new TeleportEffect(sx, sy));
+  return minion;
+}
+
+function survivalCloneSimpleType(base) {
+  var t = {};
+  for (var k in base) {
+    if (base.hasOwnProperty(k)) t[k] = base[k];
+  }
+  return t;
+}
+
+
+function getSurvivalHeroMoveSpeed() {
+  var stacks = survivalState.tapDanceStacks || 0;
+  return SURVIVAL_CONFIG.hero.moveSpeed * (1 + stacks * 0.01);
+}
+
+function updateSurvivalHeroDamageReset() {
+  var hero = survivalState.hero;
+  if (!hero) return;
+  if (survivalState.lastHeroHp && hero.hp < survivalState.lastHeroHp) {
+    if (survivalState.tapDanceStacks > 0) {
+      survivalState.tapDanceStacks = 0;
+      floatingTexts.push(new FloatingText(hero.x, hero.y - 70, '踢踏舞重置', '#ffffff'));
+    }
+  }
+  survivalState.lastHeroHp = hero.hp;
+}
+
+function triggerSurvivalAttackSkills(hero) {
+  if (hasSurvivalSkill('tap_dance')) {
+    survivalState.tapDanceStacks = Math.min(200, (survivalState.tapDanceStacks || 0) + 1);
+  }
+  if (hasSurvivalSkill('vintage_brew')) {
+    var heal = 2;
+    if (hero.hp < hero.maxHp) {
+      hero.hp = Math.min(hero.maxHp, hero.hp + heal);
+      floatingTexts.push(new FloatingText(hero.x, hero.y - 42, '+' + heal, '#2ecc71'));
+    }
+  }
+}
+
+function getSurvivalExtraAngles() {
+  var level = getSurvivalSkillLevel('extra_angles');
+  var all = [30, -30, 60, -60];
+  var result = [];
+  for (var i = 0; i < level && i < all.length; i++) result.push(all[i]);
+  return result;
+}
+
+function fireSurvivalBottle(hero, angle, damageMultiplier) {
+  var bulletImg = null;
+  if (typeof getCharSkinImage === 'function' && hero.type && hero.type.id) {
+    bulletImg = getCharSkinImage(hero.type.id, 'bullet');
+  } else if (typeof images !== 'undefined' && hero.type && hero.type.id) {
+    bulletImg = images[hero.type.id + '_bullet'];
+  }
+  var targetPos = {
+    x: hero.x + Math.cos(angle) * 120,
+    y: hero.y + Math.sin(angle) * 120
+  };
+  var dmg = Math.max(1, Math.floor((hero.atk || SURVIVAL_CONFIG.hero.atk) * (damageMultiplier || 1)));
+  var bottle = new Bottle(hero.x, hero.y, targetPos, dmg, hero.color, hero, bulletImg);
+  var speed = SURVIVAL_CONFIG.hero.bulletSpeed;
+  if (hasSurvivalSkill('deadeye')) speed *= 2;
+  bottle.speed = speed;
+  bottle.vx = Math.cos(angle) * speed;
+  bottle.vy = Math.sin(angle) * speed;
+  bottle.survivalPierceLeft = hasSurvivalSkill('pierce_bottle') ? 1 : 0;
+  bottle.survivalHitIds = {};
+  bottle.survivalExplodeRadius = getSurvivalExplodeRadius();
+  bottle.survivalSlow = hasSurvivalSkill('frozen_brew');
+  projectiles.push(bottle);
+}
+
+function getSurvivalExplodeRadius() {
+  var level = getSurvivalSkillLevel('explosive_bottle');
+  if (level <= 0) return 0;
+  return level * 25;
+}
+
+
+function applySurvivalBottleHit(bottle, target) {
+  if (!bottle || !target || !target.alive || !bottle.owner) return false;
+  if (!bottle.survivalHitIds) bottle.survivalHitIds = {};
+  bottle.survivalHitIds[target.id] = true;
+
+  bottle.owner.dealDamage(target, bottle.dmg);
+  if (bottle.survivalSlow && target.alive && typeof target.slow === 'function') {
+    target.slow(1, 20);
+  }
+
+  var radius = bottle.survivalExplodeRadius || 0;
+  if (radius > 0) {
+    var splash = Math.max(1, Math.floor(bottle.dmg * 0.5));
+    for (var i = 0; i < aliveCharacters.length; i++) {
+      var c = aliveCharacters[i];
+      if (!c || !c.alive || c === target || c === bottle.owner) continue;
+      if (isSameFaction(bottle.owner, c)) continue;
+      if (dist(bottle.x, bottle.y, c.x, c.y) <= radius) {
+        bottle.owner.dealDamage(c, splash);
+      }
+    }
+    if (typeof CircleEffect === 'function') {
+      effects.push(new CircleEffect(bottle.x, bottle.y, radius, 'rgba(255,142,60,0.55)'));
+    }
+  }
+
+  if (typeof soundManager !== 'undefined' && soundManager && soundManager.play) soundManager.play('hit');
+  effects.push(new BottleSmashEffect(bottle.x, bottle.y));
+
+  if ((bottle.survivalPierceLeft || 0) > 0) {
+    bottle.survivalPierceLeft--;
+    return true;
+  }
+  return false;
+}
+
+function getSurvivalEnemyPool() {
+  var ids = [];
+  var t = survivalState.elapsed;
+  for (var i = 0; i < SURVIVAL_CONFIG.waves.length; i++) {
+    if (t >= SURVIVAL_CONFIG.waves[i].time) {
+      ids = ids.concat(SURVIVAL_CONFIG.waves[i].ids);
+    }
+  }
+  return ids;
+}
+
+function updateSurvivalSpawns(dt) {
+  var enemyCount = 0;
+  for (var i = 0; i < characters.length; i++) {
+    if (characters[i].alive && characters[i].faction === 'B') enemyCount++;
+  }
+  if (enemyCount >= SURVIVAL_CONFIG.spawn.maxEnemies) return;
+  var interval = getSurvivalSpawnInterval();
+  survivalState.spawnTimer += dt;
+  while (survivalState.spawnTimer >= interval && enemyCount < SURVIVAL_CONFIG.spawn.maxEnemies) {
+    survivalState.spawnTimer -= interval;
+    var minutes = Math.floor(survivalState.elapsed / 60);
+    var count = getSurvivalSpawnCountPerTick(minutes);
+    for (var j = 0; j < count && enemyCount < SURVIVAL_CONFIG.spawn.maxEnemies; j++) {
+      if (spawnSurvivalEnemy()) enemyCount++;
+    }
+  }
+}
+
+function getSurvivalSpawnInterval() {
+  // 0-1分钟：2秒1只；1分钟后：每1秒触发一次刷新。
+  if (survivalState.elapsed < 60) return SURVIVAL_CONFIG.spawn.firstMinuteInterval || 2;
+  return SURVIVAL_CONFIG.spawn.baseInterval || 1;
+}
+
+function getSurvivalSpawnCountPerTick(minutes) {
+  // 0-2分钟：每次1只；2分钟：1-2只；3分钟：2-3只，以此类推。
+  if (minutes < 2) return 1;
+  var minCount = Math.max(1, minutes - 1);
+  var maxCount = Math.max(minCount, minutes);
+  return minCount + Math.floor(Math.random() * (maxCount - minCount + 1));
+}
+
+function spawnSurvivalEnemy() {
+  if (!survivalState.hero) return;
+  var pool = getSurvivalEnemyPool();
+  if (!pool.length) return;
+  var id = pool[Math.floor(Math.random() * pool.length)];
+  var base = getCharTypeById(id);
+  if (!base) return;
+  var minutes = Math.floor(survivalState.elapsed / 60);
+  var hpScale = SURVIVAL_CONFIG.spawn.baseHpScale + minutes * SURVIVAL_CONFIG.spawn.hpScalePerMinute;
+  var atkScale = SURVIVAL_CONFIG.spawn.baseAtkScale + minutes * SURVIVAL_CONFIG.spawn.atkScalePerMinute;
+  var type = survivalCloneType(base, hpScale, false, atkScale);
+  // 前2分钟新刷出的怪物攻击间隔为原模式70%，只锁定新怪，不影响已在场怪物。
+  if (survivalState.elapsed < 120 && typeof type.cooldown === 'number') {
+    type.cooldown = Math.max(100, Math.floor(type.cooldown * 0.7));
+  }
+  var pos = getSurvivalSpawnPosition();
+  var enemy = new Character(type, pos.x, pos.y, { faction: 'B' });
+  enemy.forceDefaultSkin = true;
+  enemy.survivalEnemy = true;
+  enemy.spawnAnim = 0;
+  enemy.displayName = null;
+  characters.push(enemy);
+  updateAliveCache();
+  return enemy;
+}
+
+function getSurvivalSpawnPosition() {
+  // 从当前可见视野的边缘刷怪，避免大地图下刷在远处看不到。
+  // 使用逻辑视口坐标，不受不同手机分辨率影响。
+  var viewW = survivalState.viewWidth || survivalState.width || 1280;
+  var viewH = survivalState.viewHeight || survivalState.height || 720;
+  var camX = survivalState.cameraX || 0;
+  var camY = survivalState.cameraY || 0;
+  var edgePad = 36;
+  var side = Math.floor(Math.random() * 4);
+  var x;
+  var y;
+  if (side === 0) { // top
+    x = camX + Math.random() * viewW;
+    y = camY + edgePad;
+  } else if (side === 1) { // right
+    x = camX + viewW - edgePad;
+    y = camY + Math.random() * viewH;
+  } else if (side === 2) { // bottom
+    x = camX + Math.random() * viewW;
+    y = camY + viewH - edgePad;
+  } else { // left
+    x = camX + edgePad;
+    y = camY + Math.random() * viewH;
+  }
+  var margin = 60;
+  if (x < margin) x = margin;
+  if (x > SURVIVAL_CONFIG.world.width - margin) x = SURVIVAL_CONFIG.world.width - margin;
+  if (y < margin) y = margin;
+  if (y > SURVIVAL_CONFIG.world.height - margin) y = SURVIVAL_CONFIG.world.height - margin;
+  return { x: x, y: y };
+}
+
+function handleSurvivalDeaths() {
+  if (!survivalState.active) return;
+  for (var i = 0; i < characters.length; i++) {
+    var c = characters[i];
+    if (!c || c.alive || c.isSurvivalDeathHandled) continue;
+    c.isSurvivalDeathHandled = true;
+    if (c.faction === 'B') {
+      survivalState.kills++;
+      if (hasSurvivalSkill('soul_devour')) {
+        survivalState.soulAtkBonus++;
+        if (survivalState.hero) {
+          survivalState.hero.atk = SURVIVAL_CONFIG.hero.atk + survivalState.soulAtkBonus;
+        }
+      }
+      if (hasSurvivalSkill('enemy_to_friend') && c.lastSurvivalDamager && c.lastSurvivalDamager.isSurvivalMinion) {
+        spawnSurvivalHenchman(c.x, c.y);
+      }
+      addSurvivalDrop(c.x, c.y, 'exp');
+      if (Math.random() < SURVIVAL_CONFIG.drops.healChance) addSurvivalDrop(c.x + 18, c.y, 'heal');
+    } else if (c.isSurvivalMinion) {
+      if (hasSurvivalSkill('sacrifice_explode')) {
+        triggerSurvivalMinionDeathExplosion(c);
+      }
+    }
+  }
+}
+
+function triggerSurvivalMinionDeathExplosion(minion) {
+  if (!minion) return;
+  var radius = 100;
+  var dmg = Math.max(1, Math.floor(minion.atk || 1));
+  for (var i = 0; i < aliveCharacters.length; i++) {
+    var target = aliveCharacters[i];
+    if (!target || !target.alive || target.faction !== 'B') continue;
+    if (dist(minion.x, minion.y, target.x, target.y) <= radius) {
+      target.lastSurvivalDamager = minion;
+      minion.dealDamage(target, dmg);
+    }
+  }
+  if (typeof CircleEffect === 'function') {
+    effects.push(new CircleEffect(minion.x, minion.y, radius, 'rgba(255, 210, 80, 0.55)'));
+  }
+}
+
+function addSurvivalDrop(x, y, type) {
+  var maxDrops = (SURVIVAL_CONFIG.drops && SURVIVAL_CONFIG.drops.maxDrops) || 400;
+  if (type === 'exp' && survivalState.drops && survivalState.drops.length >= maxDrops) {
+    var target = null;
+    var best = Infinity;
+    for (var i = 0; i < survivalState.drops.length; i++) {
+      var d = survivalState.drops[i];
+      if (!d || !d.alive || d.type !== 'exp') continue;
+      var dd = dist(x, y, d.x, d.y);
+      if (dd < best) { best = dd; target = d; }
+    }
+    if (target) {
+      target.value = (target.value || 0) + SURVIVAL_CONFIG.drops.expValue;
+      return;
+    }
+  }
+  survivalState.drops.push({
+    x: x,
+    y: y,
+    type: type,
+    value: type === 'exp' ? SURVIVAL_CONFIG.drops.expValue : 0,
+    alive: true,
+    age: 0,
+    ttl: type === 'heal' ? ((SURVIVAL_CONFIG.drops && SURVIVAL_CONFIG.drops.healTtl) || 30) : 0,
+    bob: Math.random() * Math.PI * 2
+  });
+  compactSurvivalDrops();
+}
+
+function updateSurvivalDrops(dt) {
+  var hero = survivalState.hero;
+  if (!hero) return;
+  var pickup = SURVIVAL_CONFIG.drops.pickupRadius;
+  for (var i = 0; i < survivalState.drops.length; i++) {
+    var drop = survivalState.drops[i];
+    if (!drop.alive) continue;
+    drop.bob += dt * 4;
+    drop.age = (drop.age || 0) + dt;
+    if (drop.ttl && drop.age >= drop.ttl) { drop.alive = false; continue; }
+    var dx = hero.x - drop.x;
+    var dy = hero.y - drop.y;
+    var d = Math.sqrt(dx * dx + dy * dy) || 1;
+    if (d < pickup * 2.2) {
+      var pull = Math.min(12, 180 * dt);
+      drop.x += dx / d * pull;
+      drop.y += dy / d * pull;
+    }
+    if (d < pickup) {
+      if (drop.type === 'exp') {
+        addSurvivalExp(drop.value);
+      } else if (drop.type === 'heal') {
+        var heal = Math.max(1, Math.floor(hero.maxHp * SURVIVAL_CONFIG.drops.healPercent));
+        hero.hp = Math.min(hero.maxHp, hero.hp + heal);
+        floatingTexts.push(new FloatingText(hero.x, hero.y - 45, '+' + heal, '#2ecc71'));
+      }
+      drop.alive = false;
+    }
+    if (drop.alive && drop.type === 'exp' && hasSurvivalSkill('gatherer_minion')) {
+      if (trySurvivalMinionPickupExp(drop, pickup)) {
+        drop.alive = false;
+      }
+    }
+  }
+  survivalState.drops = survivalState.drops.filter(function(d) { return d.alive; });
+}
+
+function trySurvivalMinionPickupExp(drop, pickup) {
+  for (var i = 0; i < aliveCharacters.length; i++) {
+    var c = aliveCharacters[i];
+    if (!c || !c.alive || !c.isSurvivalMinion) continue;
+    var dx = c.x - drop.x;
+    var dy = c.y - drop.y;
+    var d = Math.sqrt(dx * dx + dy * dy) || 1;
+    if (d < pickup * 2.0) {
+      var pull = Math.min(10, 150 * (1 / 60));
+      drop.x += dx / d * pull;
+      drop.y += dy / d * pull;
+    }
+    if (d < pickup) {
+      addSurvivalExp(drop.value);
+      floatingTexts.push(new FloatingText(c.x, c.y - 35, '+经验', '#9b59b6'));
+      return true;
+    }
+  }
+  return false;
+}
+
+function addSurvivalExp(value) {
+  survivalState.exp += value;
+  while (survivalState.exp >= survivalState.nextExp) {
+    survivalState.exp -= survivalState.nextExp;
+    survivalState.level++;
+    survivalState.nextExp = survivalGetNextExp(survivalState.level);
+    survivalState.pendingLevelUps++;
+  }
+  if (survivalState.pendingLevelUps > 0 && !isSurvivalLevelPanelOpen()) {
+    showSurvivalLevelPanel();
+  }
+}
+
+function isSurvivalLevelPanelOpen() {
+  var panel = document.getElementById('survival-level-panel');
+  return !!(panel && panel.classList.contains('show'));
+}
+
+function showSurvivalLevelPanel() {
+  paused = true;
+  survivalState.skillChoices = buildSurvivalSkillChoices();
+  renderSurvivalSkillChoices();
+  var panel = document.getElementById('survival-level-panel');
+  if (panel) panel.classList.add('show');
+  updateSurvivalHud();
+}
+
+function buildSurvivalSkillChoices() {
+  var pool = [];
+  for (var i = 0; i < SURVIVAL_SKILLS.length; i++) {
+    var skill = SURVIVAL_SKILLS[i];
+    if (isSurvivalSkillAvailable(skill)) pool.push(skill);
+  }
+  for (var a = pool.length - 1; a > 0; a--) {
+    var b = Math.floor(Math.random() * (a + 1));
+    var tmp = pool[a]; pool[a] = pool[b]; pool[b] = tmp;
+  }
+  return pool.slice(0, 3);
+}
+
+function isSurvivalSkillAvailable(skill) {
+  if (!skill) return false;
+  var level = getSurvivalSkillLevel(skill.id);
+  if (level >= skill.maxLevel) return false;
+  if (skill.requires && skill.requires.length) {
+    for (var i = 0; i < skill.requires.length; i++) {
+      var req = skill.requires[i];
+      if (typeof req === 'string') {
+        if (getSurvivalSkillLevel(req) <= 0) return false;
+      } else if (req && req.id) {
+        var reqLevel = req.level || 1;
+        if (getSurvivalSkillLevel(req.id) < reqLevel) return false;
+      }
+    }
+  }
+  if (skill.talentRequired && typeof survivalTalentUnlocked === 'function') {
+    if (!survivalTalentUnlocked(skill.talentRequired)) return false;
+  }
+  return true;
+}
+
+function renderSurvivalSkillChoices() {
+  var box = document.getElementById('survival-skill-choices');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!survivalState.skillChoices.length) {
+    box.innerHTML = '<p>当前没有可选择的技能。</p>';
+    return;
+  }
+  for (var i = 0; i < survivalState.skillChoices.length; i++) {
+    var skill = survivalState.skillChoices[i];
+    var current = getSurvivalSkillLevel(skill.id);
+    var next = current + 1;
+    var desc = skill.desc[Math.min(next - 1, skill.desc.length - 1)] || '';
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'survival-skill-card';
+    btn.setAttribute('data-index', String(i));
+    btn.innerHTML = '<strong>' + skill.name + '</strong>' +
+      '<span>' + (current > 0 ? '升级 Lv.' + current + ' → Lv.' + next : '解锁 Lv.1') + '</span>' +
+      '<em>' + desc + '</em>';
+    btn.onclick = function() {
+      chooseSurvivalSkill(Number(this.getAttribute('data-index') || 0));
+    };
+    box.appendChild(btn);
+  }
+}
+
+function chooseSurvivalSkill(index) {
+  var skill = survivalState.skillChoices[index];
+  if (!skill) return;
+  var level = getSurvivalSkillLevel(skill.id);
+  if (level < skill.maxLevel) {
+    survivalState.skills[skill.id] = level + 1;
+    applySurvivalSkillImmediate(skill.id, level + 1);
+  }
+  survivalState.pendingLevelUps = Math.max(0, survivalState.pendingLevelUps - 1);
+  updateSurvivalSkillPanel();
+  var panel = document.getElementById('survival-level-panel');
+  if (survivalState.pendingLevelUps > 0) {
+    showSurvivalLevelPanel();
+  } else {
+    if (panel) panel.classList.remove('show');
+    if (!survivalState.resultShown) paused = false;
+  }
+  updateSurvivalHud();
+}
+
+function applySurvivalSkillImmediate(id, level) {
+  var hero = survivalState.hero;
+  if (!hero) return;
+  if (id === 'soul_devour') {
+    hero.atk = SURVIVAL_CONFIG.hero.atk + (survivalState.soulAtkBonus || 0);
+  }
+  if (id === 'meditation_power' || id === 'orbit_radius') {
+    updateSurvivalHeroCaptureStats();
+  }
+  if (id === 'summon_minion') {
+    survivalState.summonTimer = 0;
+  }
+}
+
+function updateSurvivalCamera() {
+  var hero = survivalState.hero;
+  if (!hero) return;
+  var viewW = survivalState.viewWidth || survivalState.width;
+  var viewH = survivalState.viewHeight || survivalState.height;
+  var maxX = Math.max(0, SURVIVAL_CONFIG.world.width - viewW);
+  var maxY = Math.max(0, SURVIVAL_CONFIG.world.height - viewH);
+  survivalState.cameraX = hero.x - viewW / 2;
+  survivalState.cameraY = hero.y - viewH / 2;
+  if (survivalState.cameraX < 0) survivalState.cameraX = 0;
+  if (survivalState.cameraY < 0) survivalState.cameraY = 0;
+  if (survivalState.cameraX > maxX) survivalState.cameraX = maxX;
+  if (survivalState.cameraY > maxY) survivalState.cameraY = maxY;
+}
+
+function renderSurvivalMode() {
+  resizeSurvivalCanvas();
+  if (!survivalCtx) return;
+  var ctx = survivalCtx;
+  ctx.fillStyle = SURVIVAL_CONFIG.world.background;
+  ctx.fillRect(0, 0, survivalState.width, survivalState.height);
+
+  ctx.save();
+  ctx.scale(survivalState.viewScale || 1, survivalState.viewScale || 1);
+  ctx.translate(-Math.round(survivalState.cameraX), -Math.round(survivalState.cameraY));
+  drawSurvivalWorldGrid(ctx);
+  var i;
+  for (i = 0; i < effects.length; i++) effects[i].draw(ctx);
+  for (i = 0; i < survivalState.drops.length; i++) drawSurvivalDrop(ctx, survivalState.drops[i]);
+  for (i = 0; i < characters.length; i++) characters[i].draw(ctx);
+  for (i = 0; i < topEffects.length; i++) topEffects[i].draw(ctx);
+  for (i = 0; i < projectiles.length; i++) projectiles[i].draw(ctx);
+  for (i = 0; i < floatingTexts.length; i++) floatingTexts[i].draw(ctx);
+  ctx.restore();
+}
+
+function drawSurvivalWorldGrid(ctx) {
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.lineWidth = 1;
+  var step = 160;
+  var x;
+  for (x = 0; x <= SURVIVAL_CONFIG.world.width; x += step) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, SURVIVAL_CONFIG.world.height); ctx.stroke();
+  }
+  var y;
+  for (y = 0; y <= SURVIVAL_CONFIG.world.height; y += step) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(SURVIVAL_CONFIG.world.width, y); ctx.stroke();
+  }
+  ctx.strokeStyle = '#222';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(2, 2, SURVIVAL_CONFIG.world.width - 4, SURVIVAL_CONFIG.world.height - 4);
+  ctx.restore();
+}
+
+function drawSurvivalDrop(ctx, drop) {
+  if (!drop.alive) return;
+  ctx.save();
+  var y = drop.y + Math.sin(drop.bob) * 3;
+  if (drop.type === 'heal') {
+    ctx.fillStyle = '#2ecc71';
+    ctx.beginPath();
+    ctx.arc(drop.x, y, 10, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('+', drop.x, y);
+  } else {
+    ctx.fillStyle = '#f1c40f';
+    ctx.beginPath();
+    ctx.arc(drop.x, y, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function checkSurvivalResult() {
+  if (!survivalState.active || survivalState.resultShown) return;
+  if (!survivalState.hero || !survivalState.hero.alive || survivalState.hero.hp <= 0) {
+    survivalState.resultShown = true;
+    paused = true;
+    showSurvivalResultPanel();
+  }
+}
+
+function showSurvivalResultPanel() {
+  var best = Number(localStorage.getItem('polo_survival_best_score') || '0');
+  if (survivalState.score > best) {
+    best = survivalState.score;
+    localStorage.setItem('polo_survival_best_score', String(best));
+  }
+  var lines = document.getElementById('survival-result-lines');
+  if (lines) {
+    lines.innerHTML = '' +
+      '<div class="survival-result-line">存活时间：' + formatSurvivalTime(survivalState.elapsed) + '</div>' +
+      '<div class="survival-result-line">击杀数：' + survivalState.kills + '</div>' +
+      '<div class="survival-result-line">等级：' + survivalState.level + '</div>' +
+      '<div class="survival-result-line">最终分数：' + survivalState.score + '</div>' +
+      '<div class="survival-result-line">本地最高分：' + best + '</div>';
+  }
+  var panel = document.getElementById('survival-result-panel');
+  if (panel) panel.classList.add('show');
+}
+
+function updateSurvivalHud() {
+  setText('survival-time', formatSurvivalTime(survivalState.elapsed));
+  setText('survival-kills', survivalState.kills);
+  setText('survival-score', survivalState.score);
+  setText('survival-level', survivalState.level);
+  setText('survival-exp', survivalState.exp + '/' + survivalState.nextExp);
+}
+
+
+function updateSurvivalSkillPanel() {
+  var list = document.getElementById('survival-skill-list');
+  if (!list) return;
+  var html = '';
+  for (var i = 0; i < SURVIVAL_SKILLS.length; i++) {
+    var skill = SURVIVAL_SKILLS[i];
+    var level = getSurvivalSkillLevel(skill.id);
+    if (level > 0) {
+      var desc = skill.desc[Math.min(level - 1, skill.desc.length - 1)] || '';
+      html += '<div class="survival-skill-owned"><strong>' + skill.name + ' Lv.' + level + '</strong><span>' + desc + '</span></div>';
+    }
+  }
+  if (!html) html = '<p>还没有获得技能。</p>';
+  if (hasSurvivalSkill('tap_dance')) {
+    html += '<div class="survival-skill-owned"><strong>踢踏舞层数</strong><span>' + (survivalState.tapDanceStacks || 0) + '/200</span></div>';
+  }
+  if (hasSurvivalSkill('soul_devour')) {
+    html += '<div class="survival-skill-owned"><strong>吞噬灵魂加成</strong><span>攻击力 +' + (survivalState.soulAtkBonus || 0) + '</span></div>';
+  }
+  if (hasSurvivalSkill('meditation_power') && survivalState.hero) {
+    var captured = survivalState.hero.capturedBullets ? survivalState.hero.capturedBullets.length : 0;
+    html += '<div class="survival-skill-owned"><strong>沉思之力</strong><span>捕获子弹 ' + captured + '/' + (survivalState.hero.maxCapturedBullets || 0) + '</span></div>';
+  }
+  if (hasSurvivalSkill('summon_minion')) {
+    html += '<div class="survival-skill-owned"><strong>召唤小弟</strong><span>当前小弟 ' + getSurvivalMinionCount() + '</span></div>';
+  }
+  list.innerHTML = html;
+}
+
+function setText(id, text) {
+  var el = document.getElementById(id);
+  if (el) el.textContent = String(text);
+}
+
+function formatSurvivalTime(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  var m = Math.floor(sec / 60);
+  var s = sec % 60;
+  return (m < 10 ? '0' + m : '' + m) + ':' + (s < 10 ? '0' + s : '' + s);
+}
+
+function closeSurvivalPanels() {
+  var ids = ['survival-pause-panel', 'survival-talent-panel', 'survival-level-panel', 'survival-result-panel', 'survival-notice-panel'];
+  for (var i = 0; i < ids.length; i++) {
+    var el = document.getElementById(ids[i]);
+    if (el) el.classList.remove('show');
+  }
+}
+
+
+
+function clearSurvivalRuntimeCaches() {
+  survivalState.drops = [];
+  survivalState.delayedShots = [];
+  survivalState.skillChoices = [];
+  survivalState.pendingLevelUps = 0;
+  survivalState.hero = null;
+  survivalState.summonTimer = 0;
+  if (survivalState.joystick) {
+    survivalState.joystick.active = false;
+    survivalState.joystick.id = null;
+    survivalState.joystick.dx = 0;
+    survivalState.joystick.dy = 0;
+  }
+}
+
+function trimSurvivalArray(arr, maxCount) {
+  if (!arr || !maxCount || arr.length <= maxCount) return arr;
+  return arr.slice(arr.length - maxCount);
+}
+
+function enforceSurvivalPerformanceLimits() {
+  if (currentGameMode !== 'survival' || !survivalState || !survivalState.active) return;
+  var perf = SURVIVAL_CONFIG.performance || {};
+  var maxProjectiles = perf.maxProjectiles || 100;
+  if (projectiles && projectiles.length > maxProjectiles) {
+    var excess = projectiles.length - maxProjectiles;
+    for (var i = 0; i < projectiles.length && excess > 0; i++) {
+      if (projectiles[i] && projectiles[i].alive) {
+        projectiles[i].alive = false;
+        excess--;
+      }
+    }
+  }
+  var maxFloating = perf.maxFloatingTexts || 80;
+  if (floatingTexts && floatingTexts.length > maxFloating) {
+    floatingTexts = trimSurvivalArray(floatingTexts, maxFloating);
+  }
+  var maxEffects = perf.maxEffects || 120;
+  if (effects && effects.length > maxEffects) effects = trimSurvivalArray(effects, maxEffects);
+  if (topEffects && topEffects.length > maxEffects) topEffects = trimSurvivalArray(topEffects, maxEffects);
+}
+
+function compactSurvivalDrops() {
+  var maxDrops = (SURVIVAL_CONFIG.drops && SURVIVAL_CONFIG.drops.maxDrops) || 400;
+  if (!survivalState.drops || survivalState.drops.length <= maxDrops) return;
+  var expDrops = [];
+  var otherDrops = [];
+  for (var i = 0; i < survivalState.drops.length; i++) {
+    var d = survivalState.drops[i];
+    if (!d || !d.alive) continue;
+    if (d.type === 'exp') expDrops.push(d);
+    else otherDrops.push(d);
+  }
+  var keepExpCount = Math.max(0, maxDrops - otherDrops.length);
+  while (expDrops.length > keepExpCount && expDrops.length > 1) {
+    var a = expDrops.shift();
+    var b = expDrops[0];
+    if (a && b) b.value = (b.value || 0) + (a.value || 0);
+  }
+  survivalState.drops = otherDrops.concat(expDrops);
+}
+
+function showSurvivalNoticePanel() {
+  paused = true;
+  var panel = document.getElementById('survival-notice-panel');
+  if (panel) panel.classList.add('show');
+}
+
+function closeSurvivalNoticePanel() {
+  var panel = document.getElementById('survival-notice-panel');
+  if (panel) panel.classList.remove('show');
+  if (!survivalState.resultShown && survivalState.active) paused = false;
+}
+
+function returnSurvivalHome() {
+  survivalState.active = false;
+  currentGameMode = 'single';
+  paused = false;
+  resetGame();
+  clearSurvivalRuntimeCaches();
+  closeSurvivalPanels();
+  var root = document.getElementById('survival-mode');
+  if (root) {
+    root.classList.remove('show');
+    root.style.display = 'none';
+  }
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.style.display = '';
+    modeSelect.classList.add('show');
+  }
+}
+
+function initSurvivalControls() {
+  var pauseBtn = document.getElementById('btn-survival-pause');
+  if (pauseBtn) pauseBtn.addEventListener('click', function(e) { e.preventDefault(); paused = true; document.getElementById('survival-pause-panel').classList.add('show'); });
+  var resumeBtn = document.getElementById('btn-survival-resume');
+  if (resumeBtn) resumeBtn.addEventListener('click', function(e) { e.preventDefault(); document.getElementById('survival-pause-panel').classList.remove('show'); paused = false; });
+  var restartBtn = document.getElementById('btn-survival-restart');
+  if (restartBtn) restartBtn.addEventListener('click', function(e) { e.preventDefault(); startSurvivalGame(); });
+  var homeBtn = document.getElementById('btn-survival-home');
+  if (homeBtn) homeBtn.addEventListener('click', function(e) { e.preventDefault(); returnSurvivalHome(); });
+  var resultRestart = document.getElementById('btn-survival-result-restart');
+  if (resultRestart) resultRestart.addEventListener('click', function(e) { e.preventDefault(); startSurvivalGame(); });
+  var resultHome = document.getElementById('btn-survival-result-home');
+  if (resultHome) resultHome.addEventListener('click', function(e) { e.preventDefault(); returnSurvivalHome(); });
+  var noticeOk = document.getElementById('btn-survival-notice-ok');
+  if (noticeOk) noticeOk.addEventListener('click', function(e) { e.preventDefault(); closeSurvivalNoticePanel(); });
+  var talentBtn = document.getElementById('btn-survival-talents');
+  if (talentBtn) talentBtn.addEventListener('click', function(e) { e.preventDefault(); updateSurvivalSkillPanel(); document.getElementById('survival-talent-panel').classList.add('show'); });
+  var talentClose = document.getElementById('btn-survival-talent-close');
+  if (talentClose) talentClose.addEventListener('click', function(e) { e.preventDefault(); document.getElementById('survival-talent-panel').classList.remove('show'); });
+  var levelOk = document.getElementById('btn-survival-level-ok');
+  if (levelOk) levelOk.addEventListener('click', function(e) { e.preventDefault(); document.getElementById('survival-level-panel').classList.remove('show'); if (!survivalState.resultShown) paused = false; });
+  initSurvivalJoystick();
+  initSurvivalKeyboard();
+}
+
+function initSurvivalJoystick() {
+  var stick = document.getElementById('survival-joystick');
+  var knob = document.getElementById('survival-joystick-knob');
+  var area = document.getElementById('survival-game-area') || document.getElementById('survival-mode') || window;
+  if (!stick || !knob) return;
+
+  function hasOpenSurvivalPanel() {
+    var panels = document.querySelectorAll('#survival-mode .survival-panel-mask.show');
+    return panels && panels.length > 0;
+  }
+
+  function getJoystickZone() {
+    var vw = window.innerWidth || document.documentElement.clientWidth || 800;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 450;
+    var side = Math.min(vw * 0.5, vh);
+    return {
+      left: 0,
+      top: vh - side,
+      right: side,
+      bottom: vh,
+      width: side,
+      height: side
+    };
+  }
+
+  function isInJoystickZone(clientX, clientY) {
+    var z = getJoystickZone();
+    return clientX >= z.left && clientX <= z.right && clientY >= z.top && clientY <= z.bottom;
+  }
+
+  function placeStickAt(clientX, clientY) {
+    var parent = stick.offsetParent || document.getElementById('survival-game-area') || document.body;
+    var parentRect = parent.getBoundingClientRect ? parent.getBoundingClientRect() : { left: 0, top: 0 };
+    var z = getJoystickZone();
+    var w = stick.offsetWidth || 128;
+    var h = stick.offsetHeight || 128;
+    var halfW = w / 2;
+    var halfH = h / 2;
+    var cx = clientX;
+    var cy = clientY;
+    if (cx < z.left + halfW) cx = z.left + halfW;
+    if (cx > z.right - halfW) cx = z.right - halfW;
+    if (cy < z.top + halfH) cy = z.top + halfH;
+    if (cy > z.bottom - halfH) cy = z.bottom - halfH;
+    stick.style.left = (cx - parentRect.left - halfW) + 'px';
+    stick.style.top = (cy - parentRect.top - halfH) + 'px';
+    stick.style.right = 'auto';
+    stick.style.bottom = 'auto';
+  }
+
+  function resetStickPosition() {
+    stick.style.left = '';
+    stick.style.top = '';
+    stick.style.right = '';
+    stick.style.bottom = '';
+  }
+
+  function resetKnob() {
+    survivalState.joystick.active = false;
+    survivalState.joystick.id = null;
+    survivalState.joystick.dx = 0;
+    survivalState.joystick.dy = 0;
+    knob.style.left = '29%';
+    knob.style.top = '29%';
+    resetStickPosition();
+  }
+
+  function moveKnob(clientX, clientY) {
+    var rect = stick.getBoundingClientRect();
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    var dx = clientX - cx;
+    var dy = clientY - cy;
+    var max = rect.width * 0.31;
+    var d = Math.sqrt(dx * dx + dy * dy) || 1;
+    if (d > max) { dx = dx / d * max; dy = dy / d * max; d = max; }
+    survivalState.joystick.dx = dx / max;
+    survivalState.joystick.dy = dy / max;
+    knob.style.left = (29 + dx / rect.width * 100) + '%';
+    knob.style.top = (29 + dy / rect.height * 100) + '%';
+  }
+
+  function beginJoystick(id, clientX, clientY) {
+    if (currentGameMode !== 'survival' || hasOpenSurvivalPanel()) return false;
+    if (!isInJoystickZone(clientX, clientY)) return false;
+    survivalState.joystick.active = true;
+    survivalState.joystick.id = id;
+    placeStickAt(clientX, clientY);
+    moveKnob(clientX, clientY);
+    return true;
+  }
+
+  area.addEventListener('touchstart', function(e) {
+    if (!e.changedTouches || e.changedTouches.length <= 0) return;
+    for (var i = 0; i < e.changedTouches.length; i++) {
+      var t = e.changedTouches[i];
+      if (beginJoystick(t.identifier, t.clientX, t.clientY)) {
+        e.preventDefault();
+        return;
+      }
+    }
+  }, { passive: false });
+
+  window.addEventListener('touchmove', function(e) {
+    if (survivalState.joystick.id === null) return;
+    for (var i = 0; i < e.changedTouches.length; i++) {
+      var t = e.changedTouches[i];
+      if (t.identifier === survivalState.joystick.id) {
+        moveKnob(t.clientX, t.clientY);
+        e.preventDefault();
+        return;
+      }
+    }
+  }, { passive: false });
+
+  window.addEventListener('touchend', function(e) {
+    if (survivalState.joystick.id === null) return;
+    for (var i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === survivalState.joystick.id) {
+        resetKnob();
+        e.preventDefault();
+        return;
+      }
+    }
+  }, { passive: false });
+
+  window.addEventListener('touchcancel', function(e) {
+    if (survivalState.joystick.id !== null) {
+      resetKnob();
+      if (e && e.preventDefault) e.preventDefault();
+    }
+  }, { passive: false });
+
+  area.addEventListener('mousedown', function(e) {
+    if (beginJoystick('mouse', e.clientX, e.clientY)) e.preventDefault();
+  });
+  window.addEventListener('mousemove', function(e) {
+    if (survivalState.joystick.id === 'mouse') moveKnob(e.clientX, e.clientY);
+  });
+  window.addEventListener('mouseup', function() {
+    if (survivalState.joystick.id === 'mouse') resetKnob();
+  });
+}
+
+function initSurvivalKeyboard() {
+  window.addEventListener('keydown', function(e) {
+    if (currentGameMode !== 'survival') return;
+    var k = e.key || '';
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') survivalState.keys.left = true;
+    if (k === 'ArrowRight' || k === 'd' || k === 'D') survivalState.keys.right = true;
+    if (k === 'ArrowUp' || k === 'w' || k === 'W') survivalState.keys.up = true;
+    if (k === 'ArrowDown' || k === 's' || k === 'S') survivalState.keys.down = true;
+  });
+  window.addEventListener('keyup', function(e) {
+    var k = e.key || '';
+    if (k === 'ArrowLeft' || k === 'a' || k === 'A') survivalState.keys.left = false;
+    if (k === 'ArrowRight' || k === 'd' || k === 'D') survivalState.keys.right = false;
+    if (k === 'ArrowUp' || k === 'w' || k === 'W') survivalState.keys.up = false;
+    if (k === 'ArrowDown' || k === 's' || k === 'S') survivalState.keys.down = false;
+  });
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initSurvivalControls);
+} else {
+  initSurvivalControls();
+}

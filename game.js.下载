@@ -1,0 +1,4104 @@
+// PVP_LOCAL_FALLBACK_BUILD_20260501_80
+// 游戏核心 - 性能优化、工具函数、游戏循环、模式管理
+
+// ============ 更新UI ============
+function updateStats() {
+  var alive = characters.filter(function(c) { return c.alive; }).length;
+  document.getElementById('stats').textContent = '角色数: ' + alive;
+}
+
+function updateHint() {
+  var hint = document.getElementById('hint');
+  if (selectedType) {
+    var type = CHAR_TYPES.find(function(t) { return t.id === selectedType; });
+    hint.textContent = '已选择 ' + type.name + '，点击场地放置';
+  } else {
+    hint.textContent = '选择左侧角色，点击场地放置';
+  }
+}
+
+// ============ 绘制背景 ============
+function drawBackground() {
+  var grad = ctx.createLinearGradient(0, 0, 0, cssHeight);
+  grad.addColorStop(0, '#87CEEB');
+  grad.addColorStop(1, '#5DADE2');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, cssWidth, cssHeight);
+}
+
+// ============ 绘制鼠标/触摸预览 ============
+function drawPreview() {
+  if (!previewPos || !selectedType) return;
+  var type = CHAR_TYPES.find(function(t) { return t.id === selectedType; });
+  if (!type) return;
+  ctx.save();
+  ctx.globalAlpha = 0.5;
+  ctx.beginPath();
+  ctx.arc(previewPos.x, previewPos.y, 20, 0, Math.PI * 2);
+  ctx.fillStyle = type.color;
+  ctx.fill();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4, 4]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.arc(previewPos.x, previewPos.y, type.range, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = '16px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(type.icon, previewPos.x, previewPos.y);
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+// ============ 性能优化函数 ============
+// 快速距离平方比较（避免sqrt）
+function distSq(x1, y1, x2, y2) {
+  var dx = x1 - x2, dy = y1 - y2;
+  return dx * dx + dy * dy;
+}
+
+// 更新存活角色缓存
+function markSummonsOfDeadOwners() {
+  // 必须在过滤死亡角色之前执行，否则召唤者被移出 characters 后，召唤物会找不到死亡本体。
+  for (const owner of characters) {
+    if (!owner || owner.alive) continue;
+    for (const summon of characters) {
+      if (summon && summon.alive && summon.summoner === owner) {
+        summon.alive = false;
+        summon.hp = 0;
+        if (typeof DeathEffect === 'function') effects.push(new DeathEffect(summon.x, summon.y, summon.color));
+      }
+    }
+  }
+}
+
+function updateAliveCache() {
+  // 检查召唤者死亡，清除其召唤物
+  markSummonsOfDeadOwners();
+  aliveCharacters = characters.filter(c => c.alive);
+}
+
+// 空间网格系统（加速碰撞检测）
+var GRID_SIZE = 100;
+var gridW = 1, gridH = 1;
+var spatialGrid = [];
+
+function initSpatialGrid() {
+  // 根据当前游戏模式使用正确的尺寸
+  var width, height;
+  if (currentGameMode === "survival" && typeof SURVIVAL_CONFIG !== 'undefined') {
+    width = SURVIVAL_CONFIG.world.width;
+    height = SURVIVAL_CONFIG.world.height;
+  } else if (currentGameMode === "classic") {
+    width = classicWidth;
+    height = classicHeight;
+  } else if (currentGameMode === "faction") {
+    width = factionWidth;
+    height = factionHeight;
+  } else if (currentGameMode === "pve" || currentGameMode === "pvp") {
+    // PVE/PVP模式使用设计分辨率作为坐标系统（与getGameBounds一致）
+    width = DESIGN_WIDTH;
+    height = DESIGN_HEIGHT;
+  } else {
+    width = cssWidth;
+    height = cssHeight;
+  }
+  // 确保尺寸有效，避免网格初始化失败
+  if (width <= 0 || height <= 0) {
+    width = 100;
+    height = 100;
+  }
+  gridW = Math.ceil(width / GRID_SIZE);
+  gridH = Math.ceil(height / GRID_SIZE);
+  spatialGrid = new Array(gridW * gridH);
+  for (let i = 0; i < spatialGrid.length; i++) spatialGrid[i] = [];
+}
+
+function updateSpatialGrid() {
+  // 清空网格
+  for (let i = 0; i < spatialGrid.length; i++) spatialGrid[i] = [];
+  // 将角色放入网格
+  for (const c of aliveCharacters) {
+    var gx = Math.floor(c.x / GRID_SIZE);
+    var gy = Math.floor(c.y / GRID_SIZE);
+    if (gx >= 0 && gx < gridW && gy >= 0 && gy < gridH) {
+      spatialGrid[gy * gridW + gx].push(c);
+    }
+  }
+}
+
+// 获取某位置附近的角色
+function getNearbyCharacters(x, y) {
+  var result = [];
+  var gx = Math.floor(x / GRID_SIZE);
+  var gy = Math.floor(y / GRID_SIZE);
+  // 检查周围9格
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      var nx = gx + dx, ny = gy + dy;
+      if (nx >= 0 && nx < gridW && ny >= 0 && ny < gridH) {
+        result.push(...spatialGrid[ny * gridW + nx]);
+      }
+    }
+  }
+  return result;
+}
+
+// ============ Canvas 设置 ============
+var canvas = document.getElementById('game-canvas');
+var ctx = canvas.getContext('2d');
+var gameArea = document.getElementById('game-area');
+
+// 经典模式canvas
+var classicCanvas = document.getElementById('classic-canvas');
+var classicCtx = classicCanvas.getContext('2d');
+var classicGameArea = document.getElementById('classic-game-area');
+
+var canvasScale = 1; // 高分屏缩放比例
+var cssWidth = 0, cssHeight = 0; // CSS尺寸（逻辑尺寸）
+var factionWidth = 0, factionHeight = 0; // 阵营模式canvas尺寸
+var classicWidth = 0, classicHeight = 0; // 经典模式canvas尺寸
+var isInputFocused = false; // 标记输入框是否聚焦（防止软键盘触发resize）
+
+// 经典模式必须保持显示尺寸和内部逻辑尺寸都是正方形。
+// 之前 CSS 使用 width:80% + height:80%，在手机横屏/强制旋转后父容器不是正方形，
+// 会导致 canvas 显示成长方形，但内部按正方形绘制，表现为角色/场景被压扁。
+function resizeClassicCanvas() {
+  if (!classicCanvas) return 0;
+  var dpr = window.devicePixelRatio || 1;
+  var areaRect = classicGameArea ? classicGameArea.getBoundingClientRect() : classicCanvas.getBoundingClientRect();
+  var maxSize = Math.min(areaRect.width * 0.86, areaRect.height * 0.86, 520);
+  if (!maxSize || maxSize < 10) {
+    var rect = classicCanvas.getBoundingClientRect();
+    maxSize = Math.min(rect.width, rect.height) || 400;
+  }
+  var size = Math.floor(maxSize);
+
+  classicCanvas.style.width = size + 'px';
+  classicCanvas.style.height = size + 'px';
+
+  var targetW = Math.round(size * dpr);
+  var targetH = Math.round(size * dpr);
+  if (classicCanvas.width !== targetW || classicCanvas.height !== targetH) {
+    classicCanvas.width = targetW;
+    classicCanvas.height = targetH;
+  }
+  classicWidth = size;
+  classicHeight = size;
+  if (classicCtx) classicCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return size;
+}
+
+// 获取游戏边界（子弹类使用）
+function getGameBounds() {
+  if (currentGameMode === 'survival' && typeof SURVIVAL_CONFIG !== 'undefined') {
+    return { width: SURVIVAL_CONFIG.world.width, height: SURVIVAL_CONFIG.world.height };
+  } else if (currentGameMode === 'faction') {
+    return { width: factionWidth, height: factionHeight };
+  } else if (currentGameMode === 'pve' || currentGameMode === 'pvp') {
+    // PVE/PVP模式使用设计分辨率作为坐标系统
+    return { width: DESIGN_WIDTH, height: DESIGN_HEIGHT };
+  } else if (currentGameMode === 'classic') {
+    return { width: classicWidth, height: classicHeight };
+  } else {
+    return { width: cssWidth, height: cssHeight };
+  }
+}
+
+// 绘制缩放（所有模式统一）
+function getScale() {
+  return 1;
+}
+
+// 检查两个角色是否同阵营（阵营/人机/异步对战模式下）
+function isSameFaction(a, b) {
+  return (typeof isTeamBattleMode === 'function' ? isTeamBattleMode() : (currentGameMode === 'faction' || currentGameMode === 'pve' || currentGameMode === 'pvp')) && a.faction && b.faction && a.faction === b.faction;
+}
+
+function clampToBounds(obj, radius) {
+  var bounds = getGameBounds();
+  var r = radius || obj.radius || 0;
+  if (obj.x < r) obj.x = r;
+  if (obj.x > bounds.width - r) obj.x = bounds.width - r;
+  if (obj.y < r) obj.y = r;
+  if (obj.y > bounds.height - r) obj.y = bounds.height - r;
+}
+
+function resizeCanvas() {
+  // 如果输入框正在聚焦，跳过resize（避免软键盘弹出导致布局错乱）
+  if (isInputFocused) return;
+
+  var dpr = window.devicePixelRatio || 1;
+  var rect = gameArea.getBoundingClientRect();
+
+  // 存储CSS尺寸
+  cssWidth = rect.width;
+  cssHeight = rect.height;
+
+  // 设置canvas实际分辨率（高分屏适配）
+  canvas.width = rect.width * dpr;
+  canvas.height = rect.height * dpr;
+
+  // 设置canvas显示尺寸
+  canvas.style.width = rect.width + 'px';
+  canvas.style.height = rect.height + 'px';
+
+  // 缩放上下文以匹配设备像素比
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  canvasScale = dpr;
+  initSpatialGrid();
+
+  // PVE/PVP模式下更新分辨率适配
+  if (currentGameMode === 'pve') {
+    updatePVEScale();
+  } else if (currentGameMode === 'pvp') {
+    updatePVPScale();
+  }
+}
+window.addEventListener('resize', resizeCanvas);
+window.addEventListener('orientationchange', () => {
+  if (!isInputFocused) {
+    setTimeout(resizeCanvas, 200);
+  }
+});
+resizeCanvas();
+
+
+// ============ 工具函数 ============
+// ============ 工具函数 ============
+function dist(x1, y1, x2, y2) { var dx = x1 - x2, dy = y1 - y2; return Math.sqrt(dx * dx + dy * dy); }
+function distSq(x1, y1, x2, y2) { var dx = x1 - x2, dy = y1 - y2; return dx * dx + dy * dy; }
+
+// 线段与圆的相交检测
+function lineCircleIntersect(x1, y1, x2, y2, cx, cy, r) {
+  // 线段向量
+  var dx = x2 - x1;
+  var dy = y2 - y1;
+  // 圆心到线段起点的向量
+  var fx = x1 - cx;
+  var fy = y1 - cy;
+  
+  var a = dx * dx + dy * dy;
+  var b = 2 * (fx * dx + fy * dy);
+  var c = fx * fx + fy * fy - r * r;
+  
+  var discriminant = b * b - 4 * a * c;
+  if (discriminant < 0) return false;
+  
+  discriminant = Math.sqrt(discriminant);
+  var t1 = (-b - discriminant) / (2 * a);
+  var t2 = (-b + discriminant) / (2 * a);
+  
+  // 检查交点是否在线段上 (0 <= t <= 1)
+  if (t1 >= 0 && t1 <= 1) return true;
+  if (t2 >= 0 && t2 <= 1) return true;
+  
+  return false;
+}
+
+function lighten(hex, amt) {
+  var r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+  return `rgb(${Math.min(255, r + amt)},${Math.min(255, g + amt)},${Math.min(255, b + amt)})`;
+}
+function darken(hex, amt) {
+  var r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+  return `rgb(${Math.max(0, r - amt)},${Math.max(0, g - amt)},${Math.max(0, b - amt)})`;
+}
+
+// ============ 坐标转换（兼容鼠标和触摸） ============
+function getCanvasPos(clientX, clientY) {
+  var rect = canvas.getBoundingClientRect();
+  return {
+    x: clientX - rect.left,
+    y: clientY - rect.top
+  };
+}
+
+function placeCharacter(clientX, clientY) {
+  if (!selectedType) return;
+  var pos = getCanvasPos(clientX, clientY);
+  var type = CHAR_TYPES.find(t => t.id === selectedType);
+  if (type && typeof isCharUnlocked === 'function' && !isCharUnlocked(type)) {
+    if (typeof showToast === 'function') showToast((type.name || '该角色') + '暂未解锁');
+    return;
+  }
+  if (type) {
+    var char = new Character(type, pos.x, pos.y);
+    // 暂停时不会更新 spawnAnim，如果保持 1.0 会以 0 缩放绘制，表现为“放置了但看不到”。
+    if (paused) char.spawnAnim = 0;
+    characters.push(char);
+    updateAliveCache(); // 立即更新缓存，确保角色显示
+    updateStats();
+  }
+}
+
+
+// ============ 游戏主循环 ============
+function gameLoop(timestamp) {
+  var dt = Math.min((timestamp - lastTime) / 1000, 0.05);
+  lastTime = timestamp;
+
+  // 只在单人模式下绘制主canvas背景
+  if (currentGameMode === 'single') {
+    drawBackground();
+  }
+
+  // 判断是否应该更新游戏逻辑（经典模式与单人模式一样，直接更新）
+  var shouldUpdate = !paused && (currentGameMode === 'single' || currentGameMode === 'classic' || currentGameMode === 'survival' || factionBattleStarted || pveBattleStarted || pvpBattleStarted);
+
+  if (shouldUpdate) {
+    var now = performance.now();
+    if (currentGameMode === 'survival' && typeof updateSurvivalMode === 'function') {
+      updateSurvivalMode(dt, now);
+    }
+    // 每帧更新空间网格，确保子弹碰撞检测准确
+    updateAliveCache();
+    updateSpatialGrid();
+    frameCount++;
+
+    // 处理待发射子弹队列（限制最大子弹数和每帧发射数）
+    var MAX_PROJECTILES = 100;
+    var MAX_SHOTS_PER_FRAME = 5;
+    var shotsThisFrame = 0;
+    if (projectiles.length < MAX_PROJECTILES) {
+      pendingShots = pendingShots.filter(shot => {
+        if (shotsThisFrame >= MAX_SHOTS_PER_FRAME) return true; // 本帧已达上限，保留
+        if (!shot.owner || !shot.owner.alive) return false;
+        if (now >= shot.time) {
+          if (shot.type === 'skillBlockLockedTarget' && typeof createSkillBlockProjectile === 'function') {
+            if (!shot.target || !shot.target.alive) return false;
+            createSkillBlockProjectile(shot.owner, shot.block, { x: shot.target.x, y: shot.target.y, entity: shot.target });
+            shotsThisFrame++;
+            return false;
+          }
+          if (shot.type === 'skillBlock' && typeof createSkillBlockProjectile === 'function') {
+            if (shot.targetEntity && shot.targetEntity.alive) {
+              createSkillBlockProjectile(shot.owner, shot.block, { x: shot.targetEntity.x, y: shot.targetEntity.y, entity: shot.targetEntity });
+              shotsThisFrame++;
+              return false;
+            }
+            var skillTargets = (typeof buildSkillBlockTargets === 'function') ? buildSkillBlockTargets(shot.owner, shot.block) : [];
+            if (!skillTargets.length) return false;
+            for (var sti = 0; sti < skillTargets.length; sti++) createSkillBlockProjectile(shot.owner, shot.block, skillTargets[sti]);
+            shotsThisFrame++;
+            return false;
+          }
+          if (!(shot.owner.target && shot.owner.target.alive)) return false;
+          var dx = shot.owner.target.x - shot.owner.x;
+          var dy = shot.owner.target.y - shot.owner.y;
+          var d = Math.sqrt(dx * dx + dy * dy) || 1;
+          var predictSpeed = 6;
+          var targetPos = {
+            x: shot.owner.target.x + shot.owner.target.vx * (d / predictSpeed) * 0.6,
+            y: shot.owner.target.y + shot.owner.target.vy * (d / predictSpeed) * 0.6
+          };
+          if (shot.type === 'nail') {
+            var nailImg = shot.img || null;
+            projectiles.push(new Nail(shot.owner.x, shot.owner.y, targetPos, shot.atk, shot.color, shot.owner, nailImg));
+          } else if (shot.type === 'zzz') {
+            var zzzImg = shot.img || null;
+            projectiles.push(new ZzzBullet(shot.owner.x, shot.owner.y, targetPos, shot.atk, shot.color, shot.owner, zzzImg));
+          } else if (shot.type === 'emoji') {
+            var emojiImg = shot.img || null;
+            projectiles.push(new EmojiProjectile(shot.owner.x, shot.owner.y, targetPos, shot.atk, shot.color, shot.owner, shot.emoji, shot.speed, shot.rotationSpeed, emojiImg));
+          }
+          shotsThisFrame++;
+          return false;
+        }
+        return true;
+      });
+    } else {
+      pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+    }
+
+    // v1.7：处理延迟动作队列（暴怒者自爆等）
+    if (typeof updatePendingActions === 'function') {
+      updatePendingActions(dt);
+    }
+
+    for (const c of aliveCharacters) {
+      if (currentGameMode === 'survival' && c.isSurvivalHero) continue;
+      c.update(now, dt);
+    }
+    if (currentGameMode === 'survival' && typeof applySurvivalEnemyProjectileSpeedScale === 'function') {
+      applySurvivalEnemyProjectileSpeedScale();
+    }
+    for (const p of projectiles) p.update(dt);
+    if (currentGameMode === 'survival' && typeof cleanupSurvivalOffscreenProjectiles === 'function') {
+      cleanupSurvivalOffscreenProjectiles();
+    }
+    if (currentGameMode === 'survival' && typeof enforceSurvivalPerformanceLimits === 'function') {
+      enforceSurvivalPerformanceLimits();
+    }
+
+    // 沉思者捕获检测：检查每个子弹是否被沉思者捕获
+    for (const p of projectiles) {
+      if (!p.alive) continue;
+      // 获取所有能捕获子弹的角色
+      var capturers = aliveCharacters.filter(c => c.canCaptureProjectiles && c.alive);
+      for (const capturer of capturers) {
+        if (capturer.checkCaptureProjectile(p)) {
+          break; // 子弹已被捕获，跳出循环
+        }
+      }
+    }
+
+    // 更新沉思者的捕获子弹
+    for (const c of aliveCharacters) {
+      if (c.canCaptureProjectiles) {
+        c.updateCapturedBullets(dt);
+      }
+    }
+
+    for (const e of effects) e.update(dt);
+    for (const e of topEffects) e.update(dt);
+    for (const f of floatingTexts) f.update(dt);
+
+    // 在过滤角色之前，检查即将死亡的乒乓男神，将其乒乓球子弹也标记为死亡
+    // 同时检查即将死亡的厨师(knife类型)，将其所有飞刀也标记为死亡
+    for (const c of characters) {
+      if (!c.alive && c.attackType === 'pingpong' && c.pingpongBullet && c.pingpongBullet.alive) {
+        c.pingpongBullet.alive = false;
+      }
+      if (!c.alive && c.attackType === 'knife' && c.knivesInFlight && c.knivesInFlight.length > 0) {
+        for (const knife of c.knivesInFlight) {
+          if (knife.alive) knife.alive = false;
+        }
+      }
+    }
+
+    if (currentGameMode === 'survival' && typeof handleSurvivalDeaths === 'function') {
+      handleSurvivalDeaths();
+    }
+
+    if (typeof markSummonsOfDeadOwners === 'function') markSummonsOfDeadOwners();
+    var prevLen = characters.length;
+    characters = characters.filter(c => c.alive);
+    if (characters.length !== prevLen) {
+      updateAliveCache();
+      updateStats();
+    }
+
+    // PVE模式胜负判定：检测一方阵营全部死亡（召唤物不算）
+    if (currentGameMode === 'pve' && pveBattleStarted && !pveResultShown) {
+      var alivePlayer = aliveCharacters.filter(c => c.faction === 'A' && !c.isSummon && !c.isClone).length;
+      var aliveAI = aliveCharacters.filter(c => c.faction === 'B' && !c.isSummon && !c.isClone).length;
+      
+      // 根据难度设置积分变化和上限
+      var scoreChange = pveDifficulty === 'hard' ? 5 : 1;
+      var scoreLimit = pveDifficulty === 'hard' ? 300 : 100;
+      
+      if (alivePlayer === 0 && aliveAI > 0) {
+        // 玩家失败
+        pveResultShown = true;
+        addRankScore(-scoreChange);
+        updatePVEScoreDisplay();
+        showPVEResultModal('失败', '排位积分-' + scoreChange);
+      } else if (aliveAI === 0 && alivePlayer > 0) {
+        // 玩家胜利
+        pveResultShown = true;
+        // 积分超过上限时不再增加
+        if (rankScore >= scoreLimit) {
+          showPVEResultModal('胜利', '积分已达上限' + scoreLimit + '，不再增加');
+        } else {
+          addRankScore(scoreChange);
+          updatePVEScoreDisplay();
+          showPVEResultModal('胜利', '排位积分+' + scoreChange);
+        }
+      }
+    }
+
+
+    // PVP异步对战胜负判定：检测一方阵营全部死亡（召唤物/分身不算）
+    if (currentGameMode === 'pvp' && pvpBattleStarted && !pvpResultShown) {
+      var alivePvpPlayer = aliveCharacters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; }).length;
+      var alivePvpOpponent = aliveCharacters.filter(function(c) { return c.faction === 'B' && !c.isSummon && !c.isClone; }).length;
+      if (alivePvpPlayer === 0 && alivePvpOpponent > 0) {
+        pvpResultShown = true;
+        showPVPResultModal('失败', '', 'lose');
+      } else if (alivePvpOpponent === 0 && alivePvpPlayer > 0) {
+        pvpResultShown = true;
+        showPVPResultModal('胜利', '', 'win');
+      } else if (alivePvpPlayer === 0 && alivePvpOpponent === 0) {
+        pvpResultShown = true;
+        showPVPResultModal('平局', '', 'draw');
+      }
+    }
+    // 在过滤子弹之前，检查死亡的乒乓子弹并触发恢复逻辑
+    for (const p of projectiles) {
+      if (!p.alive && p.originalOwner && p.originalOwner.attackType === 'pingpong') {
+        var pingpongOwner = p.originalOwner;
+        // 清理引用
+        if (pingpongOwner.pingpongBullet === p) {
+          pingpongOwner.pingpongBullet = null;
+        }
+        // 如果原owner没有子弹且还活着，启动3秒恢复机制
+        if (!pingpongOwner.hasBullet && pingpongOwner.alive) {
+          if (pingpongOwner.bulletRecoveryTimer) {
+            clearTimeout(pingpongOwner.bulletRecoveryTimer);
+          }
+          pingpongOwner.bulletRecoveryTimer = setTimeout(() => {
+            if (pingpongOwner.alive && !pingpongOwner.hasBullet) {
+              pingpongOwner.hasBullet = true;
+              pingpongOwner.bulletRecoveryTimer = null;
+            }
+          }, 3000);
+        }
+      }
+    }
+    if (currentGameMode === 'survival' && typeof checkSurvivalResult === 'function') {
+      checkSurvivalResult();
+    }
+    projectiles = projectiles.filter(p => p.alive);
+    effects = effects.filter(e => e.alive);
+    topEffects = topEffects.filter(e => e.alive);
+    floatingTexts = floatingTexts.filter(f => f.alive);
+  }
+
+  // 根据当前模式渲染到对应的canvas
+  if (currentGameMode === 'survival' && typeof renderSurvivalMode === 'function') {
+    renderSurvivalMode();
+  } else if (currentGameMode === 'faction') {
+    // 阵营模式渲染到faction-canvas
+    var factionCanvas = document.getElementById('faction-canvas');
+    var factionGameArea = document.getElementById('faction-game-area');
+    if (factionCanvas && factionGameArea) {
+      var factionCtx = factionCanvas.getContext('2d');
+      var rect = factionGameArea.getBoundingClientRect();
+      var dpr = window.devicePixelRatio || 1;
+
+      // 只在尺寸变化时更新canvas大小
+      if (factionCanvas.width !== rect.width * dpr || factionCanvas.height !== rect.height * dpr) {
+        factionCanvas.width = rect.width * dpr;
+        factionCanvas.height = rect.height * dpr;
+        factionCanvas.style.width = rect.width + 'px';
+        factionCanvas.style.height = rect.height + 'px';
+      }
+      // 始终同步更新全局尺寸变量（确保getGameBounds返回正确值）
+      factionWidth = rect.width;
+      factionHeight = rect.height;
+
+      // 重置变换矩阵并缩放
+      factionCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // 清空画布 - 恢复正常背景色
+      factionCtx.fillStyle = '#87CEEB';
+      factionCtx.fillRect(0, 0, rect.width, rect.height);
+
+      // 黑色边框
+      factionCtx.strokeStyle = '#000';
+      factionCtx.lineWidth = 2;
+      factionCtx.strokeRect(1, 1, rect.width - 2, rect.height - 2);
+
+      // 绘制游戏内容
+      for (const e of effects) e.draw(factionCtx);
+      for (const c of characters) c.draw(factionCtx);
+      for (const e of topEffects) e.draw(factionCtx);
+      for (const p of projectiles) p.draw(factionCtx);
+      for (const f of floatingTexts) f.draw(factionCtx);
+    }
+  } else if (currentGameMode === 'pve' || currentGameMode === 'pvp') {
+    // 人机/PVP对战模式渲染到设计分辨率canvas
+    var pveCanvasEl = document.getElementById(currentGameMode === 'pvp' ? 'pvp-canvas' : 'pve-canvas');
+    var pveGameAreaEl = document.getElementById(currentGameMode === 'pvp' ? 'pvp-game-area' : 'pve-game-area');
+    if (pveCanvasEl && pveGameAreaEl) {
+      var pveCtx = pveCanvasEl.getContext('2d');
+      var pveRect = pveGameAreaEl.getBoundingClientRect();
+      var pveDpr = window.devicePixelRatio || 1;
+
+      // 计算当前缩放比例
+      var currentScaleX = pveRect.width / DESIGN_WIDTH;
+      var currentScaleY = pveRect.height / DESIGN_HEIGHT;
+      var currentScale = Math.min(currentScaleX, currentScaleY);
+
+      // 计算canvas的实际尺寸（基于设计分辨率）
+      var canvasWidth = DESIGN_WIDTH * currentScale;
+      var canvasHeight = DESIGN_HEIGHT * currentScale;
+
+      // 更新canvas尺寸
+      if (pveCanvasEl.width !== canvasWidth * pveDpr || pveCanvasEl.height !== canvasHeight * pveDpr) {
+        pveCanvasEl.width = canvasWidth * pveDpr;
+        pveCanvasEl.height = canvasHeight * pveDpr;
+      }
+      pveCanvasEl.style.width = canvasWidth + 'px';
+      pveCanvasEl.style.height = canvasHeight + 'px';
+
+      // canvas居中显示
+      var offsetX = (pveRect.width - canvasWidth) / 2;
+      var offsetY = (pveRect.height - canvasHeight) / 2;
+      pveCanvasEl.style.position = 'absolute';
+      pveCanvasEl.style.left = offsetX + 'px';
+      pveCanvasEl.style.top = offsetY + 'px';
+
+      // 更新全局尺寸变量
+      pveWidth = canvasWidth;
+      pveHeight = canvasHeight;
+      PVE_SCALE = currentScale;
+
+      // 重置变换矩阵并应用缩放
+      pveCtx.setTransform(pveDpr * currentScale, 0, 0, pveDpr * currentScale, 0, 0);
+
+      // 清空画布（使用设计分辨率）
+      pveCtx.fillStyle = '#87CEEB';
+      pveCtx.fillRect(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT);
+
+      // 黑色边框
+      pveCtx.strokeStyle = '#000';
+      pveCtx.lineWidth = 2 / currentScale; // 反向调整线宽
+      pveCtx.strokeRect(1, 1, DESIGN_WIDTH - 2, DESIGN_HEIGHT - 2);
+
+      // 绘制分界虚线
+      pveCtx.strokeStyle = '#ff4444';
+      pveCtx.lineWidth = 2 / currentScale;
+      pveCtx.beginPath();
+      var pveCenterX = DESIGN_WIDTH / 2;
+      for (var vy = 0; vy < DESIGN_HEIGHT; vy += 20) {
+        pveCtx.moveTo(pveCenterX, vy);
+        pveCtx.lineTo(pveCenterX, vy + 10);
+      }
+      pveCtx.stroke();
+
+      // 绘制游戏内容（所有元素坐标基于设计分辨率，缩放已通过setTransform应用）
+      for (const eff of effects) eff.draw(pveCtx);
+      for (const c of characters) c.draw(pveCtx);
+      for (const te of topEffects) te.draw(pveCtx);
+      for (const p of projectiles) p.draw(pveCtx);
+      for (const ft of floatingTexts) ft.draw(pveCtx);
+
+      // 绘制战前占位/匹配对手阵容（对战开始前）
+      var designPlaceholders = currentGameMode === 'pvp' ? pvpPlaceholders : pvePlaceholders;
+      var designBattleStarted = currentGameMode === 'pvp' ? pvpBattleStarted : pveBattleStarted;
+      if (!designBattleStarted) {
+        var placeholderSize = 40; // 基于设计分辨率
+        if (currentGameMode === 'pvp' && pvpOpponentSnapshot && pvpOpponentSnapshot.team && pvpOpponentSnapshot.team.length) {
+          // PVP匹配成功后，在倒计时阶段直接展示对手真实上场角色，而不是默认占位图。
+          for (var pvpPi = 0; pvpPi < pvpOpponentSnapshot.team.length; pvpPi++) {
+            var item = pvpOpponentSnapshot.team[pvpPi];
+            var type = CHAR_TYPES.find(function(t) { return t.id === item.typeId; });
+            var img = type && typeof getCharSkinImage === 'function' ? getCharSkinImage(type.id, 'idle') : null;
+            var previewRadius = 40;
+            var previewW = (type && type.width ? type.width * 2 : previewRadius * 2);
+            var previewH = (type && type.height ? type.height * 2 : previewRadius * 2);
+            if (img && img.complete && img.naturalWidth > 0) {
+              var imgRatio = img.naturalWidth / img.naturalHeight;
+              var drawW = previewW;
+              var drawH = previewH;
+              if (imgRatio > previewW / previewH) {
+                drawH = previewW / imgRatio;
+              } else {
+                drawW = previewH * imgRatio;
+              }
+              pveCtx.drawImage(img, item.x - drawW / 2, item.y - drawH / 2, drawW, drawH);
+            } else {
+              pveCtx.fillStyle = type && type.color ? type.color : '#3498db';
+              pveCtx.beginPath();
+              pveCtx.arc(item.x, item.y, previewRadius, 0, Math.PI * 2);
+              pveCtx.fill();
+              pveCtx.fillStyle = '#fff';
+              pveCtx.font = 'bold 28px sans-serif';
+              pveCtx.textAlign = 'center';
+              pveCtx.textBaseline = 'middle';
+              pveCtx.fillText(type ? type.icon : '?', item.x, item.y);
+            }
+          }
+        } else if (designPlaceholders.length > 0) {
+          var placeholderImg = images['pve_placeholder'];
+          if (placeholderImg && placeholderImg.complete && placeholderImg.naturalWidth > 0) {
+            for (var pi = 0; pi < designPlaceholders.length; pi++) {
+              var p = designPlaceholders[pi];
+              pveCtx.drawImage(placeholderImg, p.x - placeholderSize/2, p.y - placeholderSize/2, placeholderSize, placeholderSize);
+            }
+          } else {
+            // 图片未加载时使用灰色方块
+            pveCtx.fillStyle = '#888';
+            for (var pi2 = 0; pi2 < designPlaceholders.length; pi2++) {
+              var p2 = designPlaceholders[pi2];
+              pveCtx.fillRect(p2.x - placeholderSize/2, p2.y - placeholderSize/2, placeholderSize, placeholderSize);
+              pveCtx.strokeStyle = '#555';
+              pveCtx.lineWidth = 2 / currentScale;
+              pveCtx.strokeRect(p2.x - placeholderSize/2, p2.y - placeholderSize/2, placeholderSize, placeholderSize);
+            }
+          }
+        }
+
+        // PVP匹配倒计时居中显示在战场中央。
+        if (currentGameMode === 'pvp' && (pvpMatchCountdownTimer || pvpMatchSearchTimer)) {
+          pveCtx.save();
+          pveCtx.setTransform(pveDpr * currentScale, 0, 0, pveDpr * currentScale, 0, 0);
+          pveCtx.imageSmoothingEnabled = false;
+          var boxW = 280;
+          var boxH = 124;
+          var boxX = Math.round(DESIGN_WIDTH / 2 - boxW / 2);
+          var boxY = Math.round(DESIGN_HEIGHT / 2 - boxH / 2);
+          pveCtx.fillStyle = '#284551';
+          pveCtx.fillRect(boxX, boxY, boxW, boxH);
+          pveCtx.strokeStyle = '#ffffff';
+          pveCtx.lineWidth = Math.max(2, 3 / currentScale);
+          pveCtx.strokeRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1);
+          pveCtx.fillStyle = '#ffffff';
+          pveCtx.textAlign = 'center';
+          pveCtx.textBaseline = 'middle';
+          pveCtx.shadowColor = 'rgba(0,0,0,0.35)';
+          pveCtx.shadowBlur = 0;
+          pveCtx.shadowOffsetY = 1;
+          if (pvpMatchSearchTimer) {
+            pveCtx.font = '700 26px "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
+            pveCtx.fillText('匹配中', DESIGN_WIDTH / 2, DESIGN_HEIGHT / 2 - 34);
+            pveCtx.font = '700 19px "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
+            pveCtx.fillText('预计等待 15-30 秒', DESIGN_WIDTH / 2, DESIGN_HEIGHT / 2 + 0);
+            pveCtx.font = '700 16px "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
+            if (pvpProfileSyncStatus === 'uploading') {
+              pveCtx.fillText('正在准备阵容', DESIGN_WIDTH / 2, DESIGN_HEIGHT / 2 + 34);
+            } else {
+              pveCtx.fillText('已等待 ' + pvpMatchSearchSeconds + ' 秒', DESIGN_WIDTH / 2, DESIGN_HEIGHT / 2 + 34);
+            }
+          } else {
+            pveCtx.font = '700 26px "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
+            pveCtx.fillText('匹配成功', DESIGN_WIDTH / 2, DESIGN_HEIGHT / 2 - 24);
+            pveCtx.font = '700 44px "Microsoft YaHei", "PingFang SC", Arial, sans-serif';
+            pveCtx.fillText(String(pvpMatchCountdownSeconds), DESIGN_WIDTH / 2, DESIGN_HEIGHT / 2 + 28);
+          }
+          pveCtx.restore();
+        }
+      }
+    }
+  } else if (currentGameMode === 'classic') {
+    // 经典模式渲染到classic-canvas
+    if (classicCanvas) {
+      resizeClassicCanvas();
+
+      // 清空画布
+      classicCtx.fillStyle = '#87CEEB';
+      classicCtx.fillRect(0, 0, classicWidth, classicHeight);
+
+      // 黑色边框
+      classicCtx.strokeStyle = '#000';
+      classicCtx.lineWidth = 2;
+      classicCtx.strokeRect(1, 1, classicWidth - 2, classicHeight - 2);
+
+      // 绘制游戏内容
+      for (const e of effects) e.draw(classicCtx);
+      for (const c of characters) c.draw(classicCtx);
+      for (const e of topEffects) e.draw(classicCtx);
+      for (const p of projectiles) p.draw(classicCtx);
+      for (const f of floatingTexts) f.draw(classicCtx);
+
+      // 暂停时不再绘制遮罩和文字，方便玩家继续放置角色。
+    }
+  } else {
+    // 单人模式渲染到主canvas
+    for (const e of effects) e.draw(ctx);
+    for (const c of characters) c.draw(ctx);
+    for (const e of topEffects) e.draw(ctx);
+    for (const p of projectiles) p.draw(ctx);
+    for (const f of floatingTexts) f.draw(ctx);
+    drawPreview();
+
+    // 暂停时不再绘制遮罩和文字，方便玩家继续放置角色。
+  }
+
+  requestAnimationFrame(gameLoop);
+}
+
+// 开场过渡页：1秒后隐藏健康游戏忠告，然后显示模式选择首页和公告，最后启动游戏循环
+setTimeout(() => {
+  document.getElementById('start-overlay').classList.add('hidden');
+  // 显示模式选择首页
+  document.getElementById('mode-select').classList.add('show');
+  // 显示首页公告（每次打开游戏都会显示）
+  document.getElementById('home-notice').classList.add('show');
+  // 同步自制角色到系统
+  syncCustomCharsToSystem();
+  // 加载保存的皮肤选择
+  loadSelectedSkins();
+  // 启动游戏循环（移到这里避免低端设备卡死）
+  requestAnimationFrame(gameLoop);
+}, 1000);
+
+// 公告内容数据
+var noticeData = {
+  '2026-05-02': [
+    '1. 排位赛模式上线，会优先为大家匹配在线对手，如果长时间匹配不到也会匹配历史玩家镜像！排位赛模式中无法使用自制角色！',
+    '2. S2赛季开启！主题假面舞会，五一每天会上线1个赛季角色，后续陆续更新，顺序为国王，圣女，医生，法官，歌姬。',
+    '3. 新增S1角色暴怒者，社区角色巨人丧尸，士兵，黄帽，dry，老大。',
+    '4. 画板功能优化，新增双指缩放功能，新增像素画板。'
+  ],
+  '2026-04-28': [
+    '1. 新增了人机模式(简单和困难)，新增全服排行榜功能，每人每天可上传一次排位积分，排行榜每天早上9点刷新！其中简单模式计分为+1/-1上限100，困难模式+5/-5，上限300，预计这周会出匹配对战的功能！！',
+    '2. 自制角色新增自制逻辑功能，支持通过积木自己给角色写简单的逻辑，每个角色目前最多支持2个技能积木，积木后续也会持续更新。'
+  ],
+  '2026-04-25': [
+    '1. 新增S1赛季角色，野蛮橄榄球，并且他有专属击败图片！新增S2赛季测试角色"空条承太郎"、"迪奥布兰度"。S2赛季主题为JOJO系列，新增特殊机制"替身"，为S2角色专属，注意：作者会多个赛季混着更新，并非开启S2就不更新S1了，原版角色会持续更新。',
+    '2. 新增社区角色：虚荣屠夫，说唱歌手，炸弹大师，帽子戏法。',
+    '3. 伐木工跟斯巴达BUG已修复，重新上线。',
+    '',
+    '社区角色每周都会更新3-5个，但是太多了主包也做不过来，生成模式预计下周更新上线！另外修改界面里可以切换角色皮肤大家记得体验哦！如果有皮肤投稿也可以在社区内发！下次更新时间预计5月8号！'
+  ],
+  '2026-04-24': [
+    '1. 新增自制角色功能！大家可以根据S1赛季的角色模板来自己制作角色了。上限2个！如果想要拓展自制角色栏位需要帮作者发视频宣传游戏哦！发完找作者领取兑换码！',
+    '2. S1角色新增无敌少侠皮肤，免费解锁，可在修改界面更换。',
+    '3. 修改新增保存设置，修改属性后，后续进入游戏依旧会生效，需要大家自己改回默认值~',
+    '4. 社区角色新增丧尸和电锯人，其余还在制作中，作者预计4月25日还会更新。',
+    '',
+    '大家如果想要投稿角色的话可以把角色的图片(攻击/待机)，技能机制，属性分享在游戏圈，我看到之后都会考虑加进去的！'
+  ],
+  '2026-04-19': [
+    '1. 新增角色交通指挥、鬼魂、妙笔233娘。',
+    '2. 修复了经典模式设置暴击不生效的问题。',
+    '3. 修复了部分角色阵营模式下会对友军造成伤害的问题。',
+    '4. 希望大家帮忙多发视频宣传下，预计下次更新时间4月24日，如果玩的人多会提前更新！',
+    '',
+    '大家如果想要投稿角色的话可以把角色的图片(攻击/待机)，技能机制，属性分享在游戏圈，我看到之后都会考虑加进去的！'
+  ],
+  '2026-04-17': [
+    '1. 更新经典模式，还原原版效果。',
+    '2. 新增赛季分类meme，本期更新阿凡提、巴依老爷、国王，大家可以自行筛选。',
+    '3. 新增4个社区角色，树、你已急哭、伐木工、斯巴达。',
+    '4. 修复了阵营模式的部分BUG。',
+    '',
+    '大家如果想要投稿角色的话可以把角色的图片(攻击/待机)，技能机制，属性分享在游戏圈，我看到之后都会考虑加进去的！'
+  ],
+  '2026-04-14': [
+    '1. 开放了阵营模式，支持左右两边分别放置不同阵营的角色，可以实现1v25的效果！',
+    '2. 新增角色：魔术师，乒乓男神，时空旅者，厨师，沉思者，西部牛仔，乞丐(社区投稿)。',
+    '3. 所有角色新增暴击率设定，默认暴击率25%，造成2倍伤害。',
+    '4. "修改"按钮新增暴击几率和攻击间隔的修改，可以调整角色攻击间隔和暴击几率。',
+    '5. "自动"按钮新增设置按钮(齿轮)，支持按赛季类型生成角色，目前只有S1赛季跟社区角色。',
+    '',
+    '大家如果想要投稿角色的话可以把角色的图片(攻击/待机)，技能机制，属性分享在游戏圈，我看到之后都会考虑加进去的！'
+  ],
+  '2026-04-10': [
+    '1. 开放沙盒模式，上线9个S1角色',
+    '2. 新增金手指功能，可以通过金手指强化指定角色',
+    '3. 新增角色属性设置，可以自由给角色调整属性'
+  ]
+};
+
+// 渲染公告内容
+function renderNoticeContent(date) {
+  var body = document.getElementById('notice-body');
+  var items = noticeData[date] || [];
+  if (items.length === 0) {
+    body.innerHTML = '<div class="notice-item" style="color:#888;text-align:center;padding:20px 0;">暂无更新内容</div>';
+  } else {
+    body.innerHTML = items.map(item => `<div class="notice-item">${item}</div>`).join('');
+  }
+}
+
+// 日期按钮点击事件
+document.querySelectorAll('.notice-date-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    // 移除所有active状态
+    document.querySelectorAll('.notice-date-btn').forEach(b => b.classList.remove('active'));
+    // 添加当前按钮active状态
+    btn.classList.add('active');
+    // 渲染对应日期内容
+    renderNoticeContent(btn.dataset.date);
+  });
+});
+
+// 关闭首页公告
+document.getElementById('home-notice-close').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('home-notice').classList.remove('show');
+});
+
+// 角色广场按钮点击事件
+document.getElementById('btn-contribute').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (typeof openRoleGallery === 'function') {
+    openRoleGallery();
+  } else {
+    document.getElementById('contribute-modal').classList.add('show');
+  }
+});
+
+// 关闭角色广场弹窗
+document.getElementById('contribute-close').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('contribute-modal').classList.remove('show');
+});
+
+// 点击角色广场弹窗背景关闭
+document.getElementById('contribute-modal').addEventListener('click', (e) => {
+  if (e.target.id === 'contribute-modal') {
+    document.getElementById('contribute-modal').classList.remove('show');
+  }
+});
+
+// 更新公告按钮（原视频活动按钮）点击事件
+document.getElementById('btn-video').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('home-notice').classList.add('show');
+});
+
+// 关闭视频活动弹窗
+document.getElementById('video-close').addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('video-modal').classList.remove('show');
+});
+
+// 点击视频活动弹窗背景关闭
+document.getElementById('video-modal').addEventListener('click', (e) => {
+  if (e.target.id === 'video-modal') {
+    document.getElementById('video-modal').classList.remove('show');
+  }
+});
+
+// 初始化公告内容（默认显示2026-05-02）
+renderNoticeContent('2026-05-02');
+
+// 模式选择按钮事件
+document.querySelectorAll('.mode-btn').forEach(btn => {
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    var mode = btn.dataset.mode;
+
+    if (mode === 'survival') {
+      if (typeof enterSurvivalMode === 'function') enterSurvivalMode();
+      return;
+    }
+
+    // 排位模式需要先检查玩家名字
+    if (mode === 'battle') {
+      if (!hasPlayerName()) {
+        // 弹出名字输入弹窗
+        var modal = document.getElementById('player-name-modal');
+        if (modal) {
+          modal.classList.add('show');
+          document.getElementById('player-name-input').focus();
+        }
+        return;
+      }
+    }
+
+    if (mode === 'sandbox') {
+      // 显示沙盒模式选择弹窗
+      var modal = document.getElementById('sandbox-select-modal');
+      if (modal) {
+        modal.classList.add('show');
+      }
+    } else if (mode === 'battle') {
+      // 显示排位模式选择弹窗
+      var modal = document.getElementById('battle-select-modal');
+      if (modal) {
+        modal.classList.add('show');
+      }
+    } else if (mode === 'classic') {
+      // 进入经典模式
+      enterClassicMode();
+    } else if (mode === 'custom') {
+      // 进入自制角色模式
+      enterCustomMode();
+    } else if (mode === 'ranking') {
+      // 打开排行榜弹窗
+      openRankingModal();
+    } else {
+      // 未开放模式提示
+      showToast('功能开发中，敬请期待！');
+    }
+  });
+});
+
+// 沙盒模式选择弹窗事件
+document.getElementById('sandbox-select-close').addEventListener('click', function() {
+  document.getElementById('sandbox-select-modal').classList.remove('show');
+});
+
+// 点击背景关闭弹窗
+document.getElementById('sandbox-select-modal').addEventListener('click', function(e) {
+  if (e.target === this) {
+    this.classList.remove('show');
+  }
+});
+
+document.querySelectorAll('.sandbox-option-btn').forEach(btn => {
+  btn.addEventListener('click', function(e) {
+    e.preventDefault();
+    var sandboxType = btn.dataset.sandbox;
+    document.getElementById('sandbox-select-modal').classList.remove('show');
+
+    if (sandboxType === 'single') {
+      // 进入沙盒模式(乱战)
+      enterSandboxSingleMode();
+    } else if (sandboxType === 'team') {
+      // 进入阵营模式
+      enterFactionMode();
+    } else if (sandboxType === 'classic') {
+      // 进入经典模式（已合并到沙盒模式内）
+      enterClassicMode();
+    }
+  });
+});
+
+// 排位模式选择弹窗事件
+document.getElementById('battle-select-close').addEventListener('click', function() {
+  document.getElementById('battle-select-modal').classList.remove('show');
+});
+
+// 点击背景关闭排位模式弹窗
+document.getElementById('battle-select-modal').addEventListener('click', function(e) {
+  if (e.target === this) {
+    this.classList.remove('show');
+  }
+});
+
+// 排位模式选项点击事件
+document.querySelectorAll('.sandbox-option-btn[data-battle]').forEach(btn => {
+  btn.addEventListener('click', function(e) {
+    e.preventDefault();
+    var battleType = btn.dataset.battle;
+    document.getElementById('battle-select-modal').classList.remove('show');
+    
+    if (battleType === 'ai-easy') {
+      // 进入人机对战简单模式
+      pveDifficulty = 'easy';
+      enterPVEMode();
+    } else if (battleType === 'ai-hard') {
+      // 进入人机对战困难模式
+      pveDifficulty = 'hard';
+      enterPVEMode();
+    } else if (battleType === 'rank') {
+      enterPVPMode();
+    }
+  });
+});
+
+// 玩家名字输入弹窗 - 取消按钮
+document.getElementById('player-name-cancel').addEventListener('click', function() {
+  document.getElementById('player-name-modal').classList.remove('show');
+  document.getElementById('player-name-input').value = '';
+});
+
+// 玩家名字输入弹窗 - 确认按钮
+document.getElementById('player-name-confirm').addEventListener('click', function() {
+  var input = document.getElementById('player-name-input');
+  var name = input.value.trim();
+
+  if (name === '') {
+    showToast('请输入玩家昵称');
+    return;
+  }
+
+  // 敏感词检测
+  var sensitiveCheck = checkSensitiveWord(name);
+  if (!sensitiveCheck.valid) {
+    showToast('昵称包含敏感词，请修改');
+    return;
+  }
+
+  playerName = name;
+  savePlayerName();
+  document.getElementById('player-name-modal').classList.remove('show');
+  input.value = '';
+  showToast('昵称设置成功！');
+});
+
+// 点击背景关闭玩家名字弹窗
+document.getElementById('player-name-modal').addEventListener('click', function(e) {
+  if (e.target === this) {
+    this.classList.remove('show');
+    document.getElementById('player-name-input').value = '';
+  }
+});
+
+// ============ 排行榜系统 ============
+// 排行榜数据（由云开发模块填充）
+var rankingData = [];
+
+// 渲染排行榜列表
+function renderRankingList() {
+  var listEl = document.getElementById('ranking-list');
+  if (!listEl) return;
+
+  listEl.innerHTML = '';
+
+  // 只显示前100条
+  var displayData = rankingData.slice(0, 100);
+
+  // 如果没有数据，显示提示
+  if (displayData.length === 0) {
+    listEl.innerHTML = '<div style="text-align:center;color:#999;padding:20px;">暂无数据</div>';
+    return;
+  }
+
+  for (var i = 0; i < displayData.length; i++) {
+    var item = displayData[i];
+    var div = document.createElement('div');
+    div.className = 'ranking-item';
+    if (i < 3) div.className += ' top-3';
+    if (item.isPlayer) div.className += ' player-self';
+
+    var rankText = i + 1;
+    if (i === 0) rankText = '🥇';
+    else if (i === 1) rankText = '🥈';
+    else if (i === 2) rankText = '🥉';
+
+    div.innerHTML = '<span class="ranking-rank">' + rankText + '</span>' +
+                    '<span class="ranking-name">' + item.name + '</span>' +
+                    '<span class="ranking-score">' + item.score + '</span>';
+
+    listEl.appendChild(div);
+  }
+}
+
+// 更新玩家信息显示
+function updateRankingPlayerInfo() {
+  var nameEl = document.querySelector('.ranking-player-name');
+  var scoreEl = document.querySelector('.ranking-player-score');
+  if (nameEl) nameEl.textContent = playerName || '未设置';
+  if (scoreEl) scoreEl.textContent = '积分: ' + rankScore;
+}
+
+// 打开排行榜弹窗（异步）
+async function openRankingModal() {
+  var titleEl = document.querySelector('.ranking-title h3');
+  var tipEl = document.querySelector('.ranking-source-tip');
+  var uploadBtn = document.getElementById('ranking-upload-btn');
+  if (titleEl) titleEl.textContent = '🏆 排行榜';
+  if (tipEl) tipEl.textContent = '每天早上9点更新~';
+  if (uploadBtn) uploadBtn.style.display = '';
+  // 先加载排位积分
+  loadRankScore();
+  // 显示弹窗（先显示，数据异步加载）
+  var modal = document.getElementById('ranking-modal');
+  if (modal) modal.classList.add('show');
+  
+  // 显示加载状态
+  var listEl = document.getElementById('ranking-list');
+  if (listEl) listEl.innerHTML = '<div style="text-align:center;color:#999;padding:20px;">加载中...</div>';
+  
+  // 从云端同步数据。排行榜失败不能影响主页面，避免部分设备黑屏。
+  try {
+    await syncRankingData();
+  } catch (e) {
+    console.error('排行榜加载失败:', e);
+    rankingData = [];
+    if (typeof showToast === 'function') showToast('排行榜加载失败，显示本地信息');
+  }
+  
+  // 渲染列表
+  renderRankingList();
+  updateRankingPlayerInfo();
+}
+
+// 关闭排行榜弹窗
+function closeRankingModal() {
+  var modal = document.getElementById('ranking-modal');
+  if (modal) modal.classList.remove('show');
+}
+
+// 排行榜关闭按钮
+document.getElementById('ranking-close').addEventListener('click', closeRankingModal);
+
+// 点击背景关闭排行榜
+document.getElementById('ranking-modal').addEventListener('click', function(e) {
+  if (e.target === this) closeRankingModal();
+});
+
+// 上传分数按钮（先显示确认弹窗）
+document.getElementById('ranking-upload-btn').addEventListener('click', function() {
+  // 排行榜上传模块异常时不要让按钮点击造成页面崩溃
+  if (typeof hasUploadedToday !== 'function' || typeof uploadScoreToCloud !== 'function') {
+    showToast('排行榜模块未加载完成，请刷新游戏或稍后再试');
+    return;
+  }
+  if (typeof isRankingUploadInProgress === 'function' && isRankingUploadInProgress()) {
+    showToast('正在上传，请稍候');
+    return;
+  }
+  // 如果今天已上传过，直接提示
+  if (hasUploadedToday()) {
+    showToast('今天已上传过分数，明天再来');
+    return;
+  }
+  // 显示确认弹窗
+  var modal = document.getElementById('upload-confirm-modal');
+  if (modal) modal.classList.add('show');
+});
+
+// 上传确认弹窗 - 取消按钮
+document.getElementById('upload-confirm-cancel').addEventListener('click', function() {
+  document.getElementById('upload-confirm-modal').classList.remove('show');
+});
+
+// 上传确认弹窗 - 确认按钮
+document.getElementById('upload-confirm-ok').addEventListener('click', function() {
+  var modal = document.getElementById('upload-confirm-modal');
+  if (modal) modal.classList.remove('show');
+  var btn = document.getElementById('upload-confirm-ok');
+  if (btn) btn.disabled = true;
+
+  try {
+    if (typeof uploadScoreToCloud !== 'function') {
+      showToast('排行榜模块未加载完成，请刷新游戏或稍后再试');
+      if (btn) btn.disabled = false;
+      return;
+    }
+    Promise.resolve(uploadScoreToCloud()).catch(function(e) {
+      console.error('上传分数按钮异常:', e);
+      showToast('上传失败，请重新打开排行榜再试');
+    }).then(function() {
+      if (btn) btn.disabled = false;
+    });
+  } catch (e) {
+    console.error('上传分数按钮异常:', e);
+    showToast('上传失败，请重新打开排行榜再试');
+    if (btn) btn.disabled = false;
+  }
+});
+
+// 进入沙盒乱战模式
+function enterSandboxSingleMode() {
+  currentGameMode = 'single';
+  resetGame();
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.classList.remove('show');
+    modeSelect.style.display = '';
+  }
+  // 同步自制角色到系统（确保新创建的角色被添加）
+  syncCustomCharsToSystem();
+  // 加载保存的属性修改
+  loadSavedAttrModsForSandbox();
+  // 重新渲染左侧角色列表（包含自制角色）
+  renderSandboxChars();
+  // 显示game-container和沙盒模式UI - 使用requestAnimationFrame确保DOM渲染完成
+  var container = document.getElementById('game-container');
+  container.classList.add('show');
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      document.getElementById('left-panel').classList.add('show');
+      document.getElementById('game-area').classList.add('show');
+      document.getElementById('right-panel').classList.add('show');
+      // 重新计算canvas尺寸（因为display:none时getBoundingClientRect返回0）
+      resizeCanvas();
+    });
+  });
+}
+
+// ============ 阵营模式 ============
+var factionSelectedType = null;
+var factionSelectedFaction = null; // 'A' 或 'B'
+var factionCanvas = document.getElementById('faction-canvas');
+// 阵营独立的属性修改记录
+var factionA_Modifications = {};
+var factionB_Modifications = {};
+// 经典模式独立的属性修改记录（暴击率默认0%，可修改）
+var classic_Modifications = {};
+
+// 加载保存的属性修改到乱战模式
+function loadSavedAttrModsForSandbox() {
+  var allMods = loadAttrModifications();
+  var sandboxMods = allMods['sandbox'] || {};
+  for (var charId in sandboxMods) {
+    var charType = CHAR_TYPES.find(function(t) { return t.id === charId; });
+    if (charType && sandboxMods[charId]) {
+      charType.hp = sandboxMods[charId].hp;
+      charType.atk = sandboxMods[charId].atk;
+      charType.range = sandboxMods[charId].range;
+      charType.critChance = sandboxMods[charId].critChance;
+      charType.cooldown = sandboxMods[charId].cooldown;
+    }
+  }
+}
+
+// 加载保存的属性修改到阵营模式
+function loadSavedAttrModsForFaction() {
+  var allMods = loadAttrModifications();
+  factionA_Modifications = allMods['faction_A'] || {};
+  factionB_Modifications = allMods['faction_B'] || {};
+}
+
+// 加载保存的属性修改到经典模式
+function loadSavedAttrModsForClassic() {
+  var allMods = loadAttrModifications();
+  classic_Modifications = allMods['classic'] || {};
+}
+
+function enterFactionMode() {
+  // 设置当前游戏模式
+  currentGameMode = 'faction';
+  // 清空之前的数据
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  factionSelectedType = null;
+  factionSelectedFaction = null;
+  // 加载保存的阵营修改记录
+  loadSavedAttrModsForFaction();
+  // 隐藏模式选择首页
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.classList.remove('show');
+    modeSelect.style.display = 'none';
+  }
+  // 隐藏个人模式界面（如果正在显示）
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  // 显示容器（阵营模式在容器内部）
+  var container = document.getElementById('game-container');
+  if (container) container.classList.add('show');
+  // 显示阵营模式界面
+  var factionMode = document.getElementById('faction-mode');
+  if (factionMode) {
+    factionMode.style.display = 'flex';
+    factionMode.classList.add('show');
+  }
+  // 初始化阵营模式（使用requestAnimationFrame确保DOM渲染完成）
+  requestAnimationFrame(() => {
+    requestAnimationFrame(initFactionMode);
+  });
+}
+
+function exitFactionMode() {
+  // 设置当前游戏模式回单人对战
+  currentGameMode = 'single';
+  // 重置对战状态
+  factionBattleStarted = false;
+  // 清理所有角色、子弹、特效
+  characters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  aliveCharacters = [];
+  updateAliveCache();
+  // 停止所有音效
+  if (typeof soundManager !== 'undefined') {
+    soundManager.stopAll();
+  }
+  // 隐藏阵营模式界面
+  var factionMode = document.getElementById('faction-mode');
+  if (factionMode) {
+    factionMode.classList.remove('show');
+    factionMode.style.display = 'none';
+  }
+  // 不显示沙盒模式界面（保持在首页）
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  // 显示模式选择首页
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.style.display = '';
+    modeSelect.classList.add('show');
+  }
+}
+
+function initFactionMode() {
+  // 初始化阵营canvas尺寸
+  var factionGameArea = document.getElementById('faction-game-area');
+  if (factionCanvas && factionGameArea) {
+    var rect = factionGameArea.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    factionCanvas.width = rect.width * dpr;
+    factionCanvas.height = rect.height * dpr;
+    factionCanvas.style.width = rect.width + 'px';
+    factionCanvas.style.height = rect.height + 'px';
+    // 设置阵营模式边界尺寸
+    factionWidth = rect.width;
+    factionHeight = rect.height;
+  }
+  // 初始化空间网格（阵营模式）
+  initSpatialGrid();
+  // 生成阵营A角色列表
+  renderFactionChars('A');
+  // 生成阵营B角色列表
+  renderFactionChars('B');
+}
+
+function renderFactionChars(faction, filter = 'all') {
+  var container = document.getElementById(`faction-${faction.toLowerCase()}-chars`);
+  if (!container) { console.warn("容器未找到: faction-" + faction.toLowerCase() + "-chars"); return; }
+  container.innerHTML = "";
+  CHAR_TYPES.forEach(type => {
+    // 隐藏赛季的角色不显示
+    if (type.season === 'hidden') return;
+    var isLocked = typeof isCharUnlocked === 'function' && !isCharUnlocked(type);
+    // 筛选逻辑
+    if (filter !== 'all' && type.season !== filter) return;
+    var card = document.createElement('div');
+    card.className = 'faction-char-card' + (isLocked ? ' locked-char-card' : '');
+    card.dataset.id = type.id;
+    card.dataset.faction = faction;
+    card.dataset.season = type.season || 'S1';
+    
+    // 判断是否使用图片（使用皮肤系统）
+    var iconHtml = type.icon;
+    var hasImage = imageList.indexOf(type.id) !== -1;
+    if (hasImage) {
+      var img = getCharSkinImage(type.id, 'idle');
+      if (img && img.complete && img.naturalWidth > 0) {
+        iconHtml = `<img src="${img.src}" alt="${type.name}" style="width:28px;height:28px;border-radius:50%;">`;
+      } else if (img) {
+        // 图片未加载完成时先用emoji，等图片加载后更新
+        iconHtml = type.icon;
+        img.onload = () => {
+          var cardIcon = card.querySelector('.card-icon');
+          if (cardIcon) {
+            cardIcon.innerHTML = `<img src="${img.src}" alt="${type.name}" style="width:28px;height:28px;border-radius:50%;">`;
+          }
+        };
+      }
+    }
+
+    card.innerHTML = `
+      <div class="card-header">
+        <div class="card-icon" style="background:${type.color}">${iconHtml}</div>
+        <div>
+          <div class="card-name">${type.name}${isLocked ? ' 🔒' : ''}</div>
+          <div class="card-type-wrapper">
+            <span class="card-type">${type.typeName}</span>
+            <span class="char-card-edit faction-edit-btn">修改</span>
+          </div>
+        </div>
+      </div>
+      <div class="card-stats">
+        ${isLocked && typeof getCharUnlockText === 'function' ? getCharUnlockText(type) : ('❤' + type.hp + ' ⚔' + type.atk + ' 📏' + type.range + '<br>' + type.desc)}
+      </div>
+    `;
+
+    // 点击选中（排除修改按钮）
+    card.addEventListener('click', (e) => {
+      // 如果点击的是修改按钮或其子元素，不处理选中逻辑
+      if (e.target.closest('.faction-edit-btn')) return;
+      if (isLocked) { if (typeof showCharUnlockPrompt === 'function') showCharUnlockPrompt(type, function(){ renderFactionChars('A'); renderFactionChars('B'); }); return; }
+      document.querySelectorAll('.faction-char-card').forEach(c => c.classList.remove('selected'));
+      if (factionSelectedType === type.id && factionSelectedFaction === faction) {
+        factionSelectedType = null;
+        factionSelectedFaction = null;
+      } else {
+        factionSelectedType = type.id;
+        factionSelectedFaction = faction;
+        card.classList.add('selected');
+      }
+      updateFactionHint();
+    });
+
+    // 修改按钮点击事件
+    var editBtn = card.querySelector('.faction-edit-btn');
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isLocked) { if (typeof showCharUnlockPrompt === 'function') showCharUnlockPrompt(type, function(){ renderFactionChars('A'); renderFactionChars('B'); }); return; }
+      showAttrModal(type, card, faction);
+    });
+
+    container.appendChild(card);
+  });
+}
+
+// 阵营模式返回首页
+document.getElementById('btn-faction-home').addEventListener('click', () => {
+  exitFactionMode();
+});
+
+// 阵营模式：隐藏/显示序号
+var btnFactionToggleNumber = document.getElementById('btn-faction-toggle-number');
+btnFactionToggleNumber.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  showCharNumber = !showCharNumber;
+  btnFactionToggleNumber.textContent = showCharNumber ? '隐藏序号' : '显示序号';
+});
+
+// 阵营模式canvas点击放置角色
+if (factionCanvas) {
+  factionCanvas.addEventListener('click', (e) => {
+    if (!factionSelectedType || !factionSelectedFaction) {
+      showToast('请先选择一个角色');
+      return;
+    }
+
+    var rect = factionCanvas.getBoundingClientRect();
+    var x = e.clientX - rect.left;
+    var y = e.clientY - rect.top;
+
+    // 创建角色实例（应用阵营修改）
+    var charType = CHAR_TYPES.find(t => t.id === factionSelectedType);
+    if (charType) {
+      // 获取阵营修改后的属性
+      var modifications = factionSelectedFaction === 'A' ? factionA_Modifications : factionB_Modifications;
+      var modifiedType = Object.assign({}, charType);
+      if (modifications[charType.id]) {
+        modifiedType.hp = modifications[charType.id].hp;
+        modifiedType.atk = modifications[charType.id].atk;
+        modifiedType.range = modifications[charType.id].range;
+        modifiedType.critChance = modifications[charType.id].critChance;
+        modifiedType.cooldown = modifications[charType.id].cooldown;
+      }
+      var char = new Character(modifiedType, x, y, { faction: factionSelectedFaction });
+      char.spawnAnim = 0; // 立即显示，不需要出场动画
+      characters.push(char);
+      updateAliveCache(); // 立即更新缓存，确保角色显示
+      updateFactionCount();
+    }
+  });
+}
+
+// 更新阵营角色计数
+function updateFactionCount() {
+  var countA = characters.filter(c => c.faction === 'A').length;
+  var countB = characters.filter(c => c.faction === 'B').length;
+  var elA = document.getElementById('faction-a-count');
+  var elB = document.getElementById('faction-b-count');
+  if (elA) elA.textContent = countA;
+  if (elB) elB.textContent = countB;
+}
+
+// 阵营模式对战状态
+var factionBattleStarted = false;
+
+// 阵营模式清场按钮
+document.getElementById('btn-faction-clear').addEventListener('click', () => {
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  factionBattleStarted = false;
+  updateFactionCount();
+  updateFactionHint();
+  showToast('已清场');
+});
+
+// 阵营模式开始对战按钮
+document.getElementById('btn-faction-start').addEventListener('click', () => {
+  if (characters.length === 0) {
+    showToast('请先放置角色');
+    return;
+  }
+  var countA = characters.filter(c => c.faction === 'A').length;
+  var countB = characters.filter(c => c.faction === 'B').length;
+  if (countA === 0 || countB === 0) {
+    showToast('双方都需要放置角色');
+    return;
+  }
+  factionBattleStarted = true;
+  updateAliveCache();
+  showToast('对战开始！');
+});
+
+// 更新阵营提示
+function updateFactionHint() {
+  var hint = document.getElementById('faction-hint');
+  if (factionBattleStarted) {
+    hint.textContent = '对战进行中...';
+  } else if (factionSelectedType && factionSelectedFaction) {
+    var type = CHAR_TYPES.find(t => t.id === factionSelectedType);
+    hint.textContent = `阵营${factionSelectedFaction} - 已选择 ${type.name}，点击场地放置`;
+  } else {
+    hint.textContent = '选择阵营角色，点击场地放置';
+  }
+}
+
+// 阵营模式筛选事件
+document.getElementById('faction-a-filter').addEventListener('change', (e) => {
+  renderFactionChars('A', e.target.value);
+});
+document.getElementById('faction-b-filter').addEventListener('change', (e) => {
+  renderFactionChars('B', e.target.value);
+});
+
+// ============ 人机对战模式 ============
+var pveSelectedType = null; // 人机对战模式选中的角色类型
+var pveSelectedSide = null; // 'player' 或 'ai'
+var pveBattleStarted = false;
+var pvePlaceholders = []; // AI侧占位符数组
+var pveResultShown = false; // 是否已显示胜负结果（避免重复显示）
+var pveLineupConfirmed = false; // 玩家是否已确认人机阵容
+var pvePreBattleSnapshot = null; // 人机开战前的玩家阵容快照
+var pveLastConfirmedSnapshot = null; // 最近一次确认过的人机玩家阵容，用于结算后/再来一局恢复
+
+// 人机对战模式所需的变量
+var pvePlayer_Modifications = {};
+var pveAI_Modifications = {};
+var pveCanvas = document.getElementById('pve-canvas');
+var pveWidth = 0;
+var pveHeight = 0;
+
+// 生成AI侧占位符 - 使用设计分辨率坐标，根据难度决定数量
+function generatePVEPlaceholders() {
+  pvePlaceholders = [];
+
+  // 根据难度决定敌人数量
+  var enemyCount = pveDifficulty === 'hard' ? 8 : 5;
+
+  // 使用设计分辨率作为坐标系统
+  var designWidth = DESIGN_WIDTH;
+  var designHeight = DESIGN_HEIGHT;
+
+  // 占位符在右侧（AI区域）- 基于设计分辨率
+  var minX = designWidth / 2 + 30; // 右侧起点，留一点边距
+  var maxX = designWidth - 30;
+  var minY = 30;
+  var maxY = designHeight - 30;
+
+  // 生成指定数量的不重叠随机位置
+  for (var i = 0; i < enemyCount; i++) {
+    var attempts = 0;
+    var validPos = false;
+    var x, y;
+
+    while (!validPos && attempts < 50) {
+      x = minX + Math.random() * (maxX - minX);
+      y = minY + Math.random() * (maxY - minY);
+
+      // 检查与已有占位符的距离（至少50像素）
+      validPos = true;
+      for (var j = 0; j < pvePlaceholders.length; j++) {
+        var p = pvePlaceholders[j];
+        if (Math.abs(x - p.x) < 50 && Math.abs(y - p.y) < 50) {
+          validPos = false;
+          break;
+        }
+      }
+      attempts++;
+    }
+
+    if (validPos) {
+      pvePlaceholders.push({ x: x, y: y });
+    }
+  }
+}
+
+
+function updatePVEConfirmButton() {
+  var btn = document.getElementById('btn-pve-confirm-lineup');
+  if (!btn) return;
+  btn.textContent = pveLineupConfirmed ? '编辑阵容' : '确认阵容';
+  btn.disabled = !!pveBattleStarted;
+}
+
+function clonePVEPlayerSnapshot(snapshot) {
+  if (!snapshot || !snapshot.length) return [];
+  var cloned = [];
+  for (var i = 0; i < snapshot.length; i++) {
+    cloned.push({
+      typeId: snapshot[i].typeId,
+      x: snapshot[i].x,
+      y: snapshot[i].y
+    });
+  }
+  return cloned;
+}
+
+function buildPVEPlayerSnapshot() {
+  var team = [];
+  var playerChars = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; });
+  for (var i = 0; i < playerChars.length; i++) {
+    team.push({
+      typeId: playerChars[i].type.id,
+      x: playerChars[i].x,
+      y: playerChars[i].y
+    });
+  }
+  return team;
+}
+
+function restorePVEPreBattleLayout() {
+  var snapshot = clonePVEPlayerSnapshot(pvePreBattleSnapshot);
+  if (!snapshot.length) snapshot = clonePVEPlayerSnapshot(pveLastConfirmedSnapshot);
+  if (!snapshot.length) snapshot = buildPVEPlayerSnapshot();
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  characters = [];
+  if (snapshot && snapshot.length) {
+    for (var i = 0; i < snapshot.length; i++) {
+      var item = snapshot[i];
+      var type = CHAR_TYPES.find(function(t) { return t.id === item.typeId; });
+      if (!type) continue;
+      var modifiedType = Object.assign({}, type);
+      if (pvePlayer_Modifications[type.id]) {
+        modifiedType.hp = pvePlayer_Modifications[type.id].hp;
+        modifiedType.atk = pvePlayer_Modifications[type.id].atk;
+        modifiedType.range = pvePlayer_Modifications[type.id].range;
+        modifiedType.critChance = pvePlayer_Modifications[type.id].critChance;
+        modifiedType.cooldown = pvePlayer_Modifications[type.id].cooldown;
+      }
+      var char = new Character(modifiedType, item.x, item.y, { faction: 'A' });
+      char.spawnAnim = 0;
+      characters.push(char);
+    }
+  }
+  aliveCharacters = characters.filter(function(c) { return c.alive; });
+  pveBattleStarted = false;
+  pveLineupConfirmed = snapshot && snapshot.length > 0;
+  pvePlaceholders = [];
+  generatePVEPlaceholders();
+  updateAliveCache();
+  updatePVECount();
+  updatePVEHint();
+  updatePVEConfirmButton();
+}
+
+function clearPVEPlayerLineupForEdit() {
+  // 编辑阵容时自动清掉玩家方和战斗残留，保留 AI 占位，方便重新布阵。
+  characters = characters.filter(function(c) { return c.faction !== 'A'; });
+  aliveCharacters = characters.filter(function(c) { return c.alive; });
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  pvePreBattleSnapshot = null;
+  pveLastConfirmedSnapshot = null;
+  pveResultShown = false;
+  updateAliveCache();
+  updatePVECount();
+}
+
+function enterPVEMode() {
+  // 设置当前游戏模式
+  currentGameMode = 'pve';
+  // PVE模式默认不显示序号
+  showCharNumber = false;
+  // 清空之前的数据
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  pveSelectedType = null;
+  pveSelectedSide = null;
+  pveLineupConfirmed = false;
+  pvePreBattleSnapshot = null;
+  pveLastConfirmedSnapshot = null;
+  // 加载保存的人机对战修改记录
+  loadSavedAttrModsForPVE();
+  // 隐藏模式选择首页
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.classList.remove('show');
+    modeSelect.style.display = 'none';
+  }
+  // 隐藏个人模式界面（如果正在显示）
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  // 显示容器（人机对战模式在容器内部）
+  var container = document.getElementById('game-container');
+  if (container) container.classList.add('show');
+  // 显示人机对战模式界面
+  var pveMode = document.getElementById('pve-mode');
+  if (pveMode) {
+    pveMode.style.display = 'flex';
+    pveMode.classList.add('show');
+  }
+  // 更新左侧标题显示玩家名称
+  var pvePlayerTitle = document.getElementById('pve-player-title');
+  if (pvePlayerTitle) {
+    pvePlayerTitle.textContent = playerName || '玩家';
+  }
+  // 初始化人机对战模式（使用requestAnimationFrame确保DOM渲染完成）
+  requestAnimationFrame(() => {
+    requestAnimationFrame(initPVEMode);
+  });
+  // 加载并显示排位积分
+  loadRankScore();
+  updatePVEScoreDisplay();
+}
+
+function exitPVEMode() {
+  // 设置当前游戏模式回单人对战
+  currentGameMode = 'single';
+  // 重置对战状态
+  pveBattleStarted = false;
+  // 清理所有角色、子弹、特效
+  characters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  aliveCharacters = [];
+  updateAliveCache();
+  // 停止所有音效
+  if (typeof soundManager !== 'undefined') {
+    soundManager.stopAll();
+  }
+  // 隐藏人机对战模式界面
+  var pveMode = document.getElementById('pve-mode');
+  if (pveMode) {
+    pveMode.classList.remove('show');
+    pveMode.style.display = 'none';
+  }
+  // 不显示沙盒模式界面（保持在首页）
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  // 显示模式选择首页
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.style.display = '';
+    modeSelect.classList.add('show');
+  }
+}
+
+// ============ PVE模式分辨率适配函数 ============
+function updatePVEScale() {
+  var pveGameArea = document.getElementById('pve-game-area');
+  if (!pveGameArea) return;
+
+  var rect = pveGameArea.getBoundingClientRect();
+  var actualWidth = rect.width;
+  var actualHeight = rect.height;
+
+  // 计算缩放比例（保持宽高比例一致，取较小值）
+  var scaleX = actualWidth / DESIGN_WIDTH;
+  var scaleY = actualHeight / DESIGN_HEIGHT;
+  PVE_SCALE = Math.min(scaleX, scaleY);
+  PVE_SCALE_X = scaleX;
+  PVE_SCALE_Y = scaleY;
+
+  // 计算canvas的实际尺寸（基于设计分辨率）
+  var canvasWidth = Math.max(1, Math.round(DESIGN_WIDTH * PVE_SCALE));
+  var canvasHeight = Math.max(1, Math.round(DESIGN_HEIGHT * PVE_SCALE));
+
+  // 设置canvas尺寸
+  var dpr = window.devicePixelRatio || 1;
+  if (pveCanvas) {
+    pveCanvas.width = canvasWidth * dpr;
+    pveCanvas.height = canvasHeight * dpr;
+    pveCanvas.style.width = canvasWidth + 'px';
+    pveCanvas.style.height = canvasHeight + 'px';
+
+    // canvas居中显示（如果容器比缩放后的canvas大）
+    var offsetX = (actualWidth - canvasWidth) / 2;
+    var offsetY = (actualHeight - canvasHeight) / 2;
+    pveCanvas.style.position = 'absolute';
+    pveCanvas.style.left = offsetX + 'px';
+    pveCanvas.style.top = offsetY + 'px';
+  }
+
+  // 设置游戏边界尺寸（基于缩放后的设计分辨率）
+  pveWidth = canvasWidth;
+  pveHeight = canvasHeight;
+}
+
+function initPVEMode() {
+  // 初始化分辨率适配
+  updatePVEScale();
+
+  // 初始化空间网格（人机对战模式）
+  initSpatialGrid();
+  // 生成玩家角色列表
+  renderPVEChars('player');
+  // 生成AI角色列表
+  renderPVEChars('ai');
+  // 重置对战状态
+  pveBattleStarted = false;
+  pveResultShown = false;
+  pveLineupConfirmed = false;
+  pvePreBattleSnapshot = null;
+  pveLastConfirmedSnapshot = null;
+  updatePVEConfirmButton();
+  pvePlaceholders = [];
+  // 生成AI侧占位符（5个随机位置）
+  generatePVEPlaceholders();
+}
+
+function renderPVEChars(side, filter = 'all') {
+  var container = document.getElementById(`pve-${side}-chars`);
+  if (!container) { console.warn("容器未找到: pve-" + side + "-chars"); return; }
+  container.innerHTML = "";
+  CHAR_TYPES.forEach(type => {
+    // 隐藏赛季的角色不显示
+    if (type.season === 'hidden') return;
+    var isLocked = typeof isCharUnlocked === 'function' && !isCharUnlocked(type);
+    // 自制角色不显示在人机对战模式
+    if (type.season === 'custom') return;
+    // 筛选逻辑
+    if (filter !== 'all' && type.season !== filter) return;
+    var card = document.createElement('div');
+    card.className = 'faction-char-card' + (isLocked ? ' locked-char-card' : '');
+    card.dataset.id = type.id;
+    card.dataset.side = side;
+    card.dataset.season = type.season || 'S1';
+    
+    // 判断是否使用图片（使用皮肤系统）
+    var iconHtml = type.icon;
+    var hasImage = imageList.indexOf(type.id) !== -1;
+    if (hasImage) {
+      var img = getCharSkinImage(type.id, 'idle');
+      if (img && img.complete && img.naturalWidth > 0) {
+        iconHtml = `<img src="${img.src}" alt="${type.name}" style="width:28px;height:28px;border-radius:50%;">`;
+      } else if (img) {
+        // 图片未加载完成时先用emoji，等图片加载后更新
+        iconHtml = type.icon;
+        img.onload = () => {
+          var cardIcon = card.querySelector('.card-icon');
+          if (cardIcon) {
+            cardIcon.innerHTML = `<img src="${img.src}" alt="${type.name}" style="width:28px;height:28px;border-radius:50%;">`;
+          }
+        };
+      }
+    }
+
+    card.innerHTML = `
+      <div class="card-header">
+        <div class="card-icon" style="background:${type.color}">${iconHtml}</div>
+        <div>
+          <div class="card-name">${type.name}${isLocked ? ' 🔒' : ''}</div>
+          <div class="card-type-wrapper">
+            <span class="card-type">${type.typeName}</span>
+          </div>
+        </div>
+      </div>
+      <div class="card-stats">
+        ${isLocked && typeof getCharUnlockText === 'function' ? getCharUnlockText(type) : ('❤' + type.hp + ' ⚔' + type.atk + ' 📏' + type.range + '<br>' + type.desc)}
+      </div>
+    `;
+
+    // 点击选中
+    card.addEventListener('click', (e) => {
+      if (isLocked) { if (typeof showCharUnlockPrompt === 'function') showCharUnlockPrompt(type, function(){ renderPVEChars('player'); renderPVEChars('ai'); }); return; }
+      document.querySelectorAll('.faction-char-card').forEach(c => c.classList.remove('selected'));
+      if (pveSelectedType === type.id && pveSelectedSide === side) {
+        pveSelectedType = null;
+        pveSelectedSide = null;
+      } else {
+        pveSelectedType = type.id;
+        pveSelectedSide = side;
+        card.classList.add('selected');
+      }
+      updatePVEHint();
+    });
+
+    container.appendChild(card);
+  });
+}
+
+// 人机对战模式返回首页
+var pveSurrenderFromHome = false; // 标记认输来源是否是返回首页
+document.getElementById('btn-pve-home').addEventListener('click', () => {
+  // 对战已开始时，弹出认输确认
+  if (pveBattleStarted) {
+    pveSurrenderFromHome = true;
+    document.getElementById('pve-surrender-modal').classList.add('show');
+  } else {
+    exitPVEMode();
+  }
+});
+
+// 人机对战模式：清场按钮（清除玩家方角色，仅对战前可用）
+var btnPVEClear = document.getElementById('btn-pve-clear');
+btnPVEClear.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  // 只能在对战开始前使用
+  if (pveBattleStarted) {
+    showToast('对战进行中，无法清场');
+    return;
+  }
+  if (pveLineupConfirmed) {
+    showToast('请先点击编辑阵容，再清场');
+    return;
+  }
+  // 清除玩家方角色（阵营A）
+  characters = characters.filter(function(c) { return c.faction !== 'A'; });
+  aliveCharacters = characters.filter(function(c) { return c.alive; });
+  updatePVECount();
+  showToast('已清除玩家方角色');
+});
+
+// 人机对战模式canvas点击放置角色
+if (pveCanvas) {
+  pveCanvas.addEventListener('click', (e) => {
+    if (!pveSelectedType || !pveSelectedSide) {
+      showToast('请先选择一个角色');
+      return;
+    }
+
+    // AI角色不能手动放置
+    if (pveSelectedSide === 'ai') {
+      showToast('AI角色由系统自动布置');
+      return;
+    }
+
+    // 对战开始后禁止放置角色
+    if (pveBattleStarted) {
+      showToast('对战进行中，无法放置角色');
+      return;
+    }
+
+    if (pveLineupConfirmed) {
+      showToast('阵容已确认，请先点击编辑阵容');
+      return;
+    }
+
+    // 检查玩家方角色数量限制（固定5个上限，召唤物不算）
+    var playerChars = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; });
+    if (playerChars.length >= 5) {
+      showToast('最多只能放置5个角色');
+      return;
+    }
+
+    // 检查是否已存在相同角色（召唤物不算）
+    var hasSameChar = playerChars.some(function(c) { return c.type.id === pveSelectedType; });
+    if (hasSameChar) {
+      showToast('不能放置相同角色');
+      return;
+    }
+
+    // 获取点击坐标并转换到设计分辨率坐标系
+    var rect = pveCanvas.getBoundingClientRect();
+    var pveGameAreaEl = document.getElementById('pve-game-area');
+    var gameAreaRect = pveGameAreaEl ? pveGameAreaEl.getBoundingClientRect() : rect;
+
+    // 计算canvas相对于游戏区域的偏移
+    var canvasOffsetX = rect.left - gameAreaRect.left;
+    var canvasOffsetY = rect.top - gameAreaRect.top;
+
+    // 点击位置相对于canvas的坐标
+    var canvasX = e.clientX - rect.left;
+    var canvasY = e.clientY - rect.top;
+
+    // 计算当前缩放比例
+    var currentScale = Math.min(gameAreaRect.width / DESIGN_WIDTH, gameAreaRect.height / DESIGN_HEIGHT);
+
+    // 转换到设计分辨率坐标系
+    var x = canvasX / currentScale;
+    var y = canvasY / currentScale;
+
+    // 检查是否在玩家区域（左侧），使用设计分辨率
+    if (x >= DESIGN_WIDTH / 2) {
+      showToast('玩家只能在左侧放置角色');
+      return;
+    }
+
+    // 创建角色实例（应用人机对战修改）- 使用设计分辨率坐标
+    var charType = CHAR_TYPES.find(t => t.id === pveSelectedType);
+    if (charType) {
+      // 获取人机对战修改后的属性
+      var modifications = pveSelectedSide === 'player' ? pvePlayer_Modifications : pveAI_Modifications;
+      var modifiedType = Object.assign({}, charType);
+      if (modifications[charType.id]) {
+        modifiedType.hp = modifications[charType.id].hp;
+        modifiedType.atk = modifications[charType.id].atk;
+        modifiedType.range = modifications[charType.id].range;
+        modifiedType.critChance = modifications[charType.id].critChance;
+        modifiedType.cooldown = modifications[charType.id].cooldown;
+      }
+      var faction = pveSelectedSide === 'player' ? 'A' : 'B';
+      var char = new Character(modifiedType, x, y, { faction: faction });
+      char.spawnAnim = 0; // 立即显示，不需要出场动画
+      characters.push(char);
+      updateAliveCache(); // 立即更新缓存，确保角色显示
+      updatePVECount();
+    }
+  });
+}
+
+// 更新人机对战角色计数（召唤物不算）
+function updatePVECount() {
+  var countPlayer = characters.filter(c => c.faction === 'A' && !c.isSummon && !c.isClone).length;
+  var countAI = characters.filter(c => c.faction === 'B' && !c.isSummon && !c.isClone).length;
+  var elPlayer = document.getElementById('pve-player-count');
+  var elAI = document.getElementById('pve-ai-count');
+  if (elPlayer) elPlayer.textContent = countPlayer;
+  if (elAI) elAI.textContent = countAI;
+}
+
+// 更新排位积分显示
+function updatePVEScoreDisplay() {
+  var elScore = document.getElementById('pve-rank-score');
+  if (elScore) elScore.textContent = '排位积分: ' + rankScore;
+}
+
+// 人机对战清场函数
+function clearPVEField() {
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  pveBattleStarted = false;
+  pveLineupConfirmed = false;
+  pvePreBattleSnapshot = null;
+  pveLastConfirmedSnapshot = null;
+  updatePVEConfirmButton();
+  // 重新生成AI侧占位符
+  pvePlaceholders = [];
+  generatePVEPlaceholders();
+  updatePVECount();
+  updatePVEHint();
+}
+
+// 人机对战认输按钮
+document.getElementById('btn-pve-surrender').addEventListener('click', () => {
+  pveSurrenderFromHome = false;
+  // 更新提示文字
+  var scoreChange = pveDifficulty === 'hard' ? 5 : 1;
+  var tipEl = document.getElementById('pve-surrender-tip');
+  if (tipEl) tipEl.textContent = '认输将扣除' + scoreChange + '点排位积分';
+  // 显示认输确认弹窗
+  var modal = document.getElementById('pve-surrender-modal');
+  if (modal) modal.classList.add('show');
+});
+
+// 认输取消按钮
+document.getElementById('btn-pve-surrender-cancel').addEventListener('click', () => {
+  var modal = document.getElementById('pve-surrender-modal');
+  if (modal) modal.classList.remove('show');
+  pveSurrenderFromHome = false;
+});
+
+// 认输确认按钮
+document.getElementById('btn-pve-surrender-confirm').addEventListener('click', () => {
+  var modal = document.getElementById('pve-surrender-modal');
+  if (modal) modal.classList.remove('show');
+  // 根据难度扣除排位积分
+  var scoreChange = pveDifficulty === 'hard' ? 5 : 1;
+  addRankScore(-scoreChange);
+  updatePVEScoreDisplay();
+  showToast('认输成功，积分-' + scoreChange);
+  // 根据来源决定后续操作
+  if (pveSurrenderFromHome) {
+    pveSurrenderFromHome = false;
+    exitPVEMode();
+  } else {
+    restorePVEPreBattleLayout();
+  }
+});
+
+// 显示胜负结果弹窗
+function showPVEResultModal(title, message) {
+  restorePVEPreBattleLayout();
+  var modal = document.getElementById('pve-result-modal');
+  var titleEl = document.getElementById('pve-result-title');
+  var messageEl = document.getElementById('pve-result-message');
+  if (modal) modal.classList.add('show');
+  if (titleEl) titleEl.textContent = title;
+  if (messageEl) messageEl.textContent = message;
+}
+
+// 重置并开始新的一局
+function resetPVEGame() {
+  restorePVEPreBattleLayout();
+  pveResultShown = false;
+}
+
+
+// 胜负弹窗按钮事件（延迟到DOM加载完成）
+document.addEventListener('DOMContentLoaded', () => {
+  // 加载玩家名字
+  loadPlayerName();
+
+  var btnPveResultHome = document.getElementById('btn-pve-result-home');
+  if (btnPveResultHome) {
+    btnPveResultHome.addEventListener('click', () => {
+      var modal = document.getElementById('pve-result-modal');
+      if (modal) modal.classList.remove('show');
+      // 隐藏弹窗后返回首页
+      exitPVEMode();
+    });
+  }
+
+  var btnPveResultAgain = document.getElementById('btn-pve-result-again');
+  if (btnPveResultAgain) {
+    btnPveResultAgain.addEventListener('click', () => {
+      var modal = document.getElementById('pve-result-modal');
+      if (modal) modal.classList.remove('show');
+      // 隐藏弹窗后重置游戏
+      resetPVEGame();
+      showToast('新游戏开始');
+    });
+  }
+});
+
+
+// 人机对战模式确认/编辑阵容按钮
+var btnPVEConfirmLineup = document.getElementById('btn-pve-confirm-lineup');
+if (btnPVEConfirmLineup) {
+  btnPVEConfirmLineup.addEventListener('click', function() {
+    if (pveBattleStarted) {
+      showToast('对战进行中，无法编辑阵容');
+      return;
+    }
+    var countPlayer = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; }).length;
+    if (!pveLineupConfirmed) {
+      if (countPlayer === 0) {
+        showToast('请先放置玩家角色');
+        return;
+      }
+      pvePreBattleSnapshot = buildPVEPlayerSnapshot();
+      pveLastConfirmedSnapshot = clonePVEPlayerSnapshot(pvePreBattleSnapshot);
+      pveLineupConfirmed = true;
+      showToast('阵容已确认');
+    } else {
+      pveLineupConfirmed = false;
+      clearPVEPlayerLineupForEdit();
+      showToast('已进入编辑阵容状态，已清空当前阵容');
+    }
+    updatePVEConfirmButton();
+    updatePVEHint();
+  });
+}
+
+// 人机对战模式开始对战按钮
+document.getElementById('btn-pve-start').addEventListener('click', () => {
+  if (pveBattleStarted) {
+    showToast('对战已经开始');
+    return;
+  }
+  var countPlayer = characters.filter(c => c.faction === 'A' && !c.isSummon && !c.isClone).length;
+  if (countPlayer === 0) {
+    showToast('请先放置玩家角色');
+    return;
+  }
+  if (!pveLineupConfirmed) {
+    showToast('请先确认阵容');
+    return;
+  }
+  pvePreBattleSnapshot = buildPVEPlayerSnapshot();
+  pveLastConfirmedSnapshot = clonePVEPlayerSnapshot(pvePreBattleSnapshot);
+
+  // 把占位符变成随机AI角色
+  if (pvePlaceholders.length > 0) {
+    // 获取所有可选角色类型（排除隐藏赛季和自制角色）
+    var availableTypes = CHAR_TYPES.filter(function(t) {
+      return t.season !== 'hidden' && t.season !== 'custom' && (typeof isCharUnlocked !== 'function' || isCharUnlocked(t));
+    });
+    // 用于追踪已选角色，防止重复
+    var usedTypeIds = [];
+
+    for (var i = 0; i < pvePlaceholders.length; i++) {
+      var p = pvePlaceholders[i];
+      // 从可选角色中排除已使用的
+      var remainingTypes = availableTypes.filter(function(t) {
+        return usedTypeIds.indexOf(t.id) === -1;
+      });
+      // 如果没有可选角色了，跳出循环
+      if (remainingTypes.length === 0) break;
+      // 随机选择一个角色类型
+      var randomType = remainingTypes[Math.floor(Math.random() * remainingTypes.length)];
+      usedTypeIds.push(randomType.id);
+
+      // 获取AI修改后的属性
+      var modifications = pveAI_Modifications;
+      var modifiedType = Object.assign({}, randomType);
+      if (modifications[randomType.id]) {
+        modifiedType.hp = modifications[randomType.id].hp;
+        modifiedType.atk = modifications[randomType.id].atk;
+        modifiedType.range = modifications[randomType.id].range;
+        modifiedType.critChance = modifications[randomType.id].critChance;
+        modifiedType.cooldown = modifications[randomType.id].cooldown;
+      }
+
+      // 创建AI角色（阵营B）
+      var char = new Character(modifiedType, p.x, p.y, { faction: 'B' });
+      char.spawnAnim = 0; // 立即显示
+      characters.push(char);
+    }
+
+    // 清空占位符
+    pvePlaceholders = [];
+    updateAliveCache();
+    updatePVECount();
+  }
+
+  pveBattleStarted = true;
+  updatePVEConfirmButton();
+  updateAliveCache();
+  showToast('对战开始！');
+});
+
+// 更新人机对战提示
+function updatePVEHint() {
+  var hint = document.getElementById('pve-hint');
+  if (pveBattleStarted) {
+    hint.textContent = '对战进行中...';
+  } else if (pveLineupConfirmed) {
+    hint.textContent = '阵容已确认，可以开始对战；需要调整请点击编辑阵容';
+  } else if (pveSelectedType && pveSelectedSide) {
+    var type = CHAR_TYPES.find(t => t.id === pveSelectedType);
+    var sideName = pveSelectedSide === 'player' ? '玩家' : 'AI';
+    hint.textContent = `${sideName} - 已选择 ${type.name}，点击场地放置`;
+  } else {
+    hint.textContent = '选择玩家角色，点击场地放置，完成后点击确认阵容';
+  }
+}
+
+// 人机对战模式筛选事件
+document.getElementById('pve-player-filter').addEventListener('change', (e) => {
+  renderPVEChars('player', e.target.value);
+});
+document.getElementById('pve-ai-filter').addEventListener('change', (e) => {
+  renderPVEChars('ai', e.target.value);
+});
+
+// 加载保存的人机对战属性修改
+function loadSavedAttrModsForPVE() {
+  try {
+    var saved = localStorage.getItem('polo_attr_modifications');
+    if (saved) {
+      var data = JSON.parse(saved);
+      if (data.pvePlayer) pvePlayer_Modifications = data.pvePlayer;
+      if (data.pveAI) pveAI_Modifications = data.pveAI;
+    }
+  } catch (e) {
+    console.error('加载人机对战属性修改失败:', e);
+  }
+}
+
+
+// ============ 排位对战框架（前端骨架） ============
+// 当前版本复用人机模式的设计分辨率战场与阵营战斗逻辑，云端只负责阵容镜像匹配。
+var pvpSelectedType = null;
+var pvpBattleStarted = false;
+var pvpResultShown = false;
+var pvpLineupConfirmed = false;
+var pvpMatchCountdownTimer = null;
+var pvpMatchCountdownSeconds = 0;
+var pvpMatchSearchTimer = null;
+var pvpMatchSearchSeconds = 0;
+var pvpCloudMatchElapsed = 0;
+var pvpCloudMatchFallbackAt = 0;
+var pvpCloudMatchInFlight = false;
+var pvpCloudMatchDone = false;
+var pvpHeartbeatTimer = null;
+var pvpBattleStartTime = 0;
+var pvpBattleTimerInterval = null;
+var pvpResultSubmitInProgress = false;
+var pvpBattleSubmitted = false;
+var pvpPlaceholders = [];
+var pvpOpponentSnapshot = null;
+var pvpLastConfirmedSnapshot = null; // 最近一次确认过的排位己方阵容，用于再来一局恢复
+var pvpBattleId = null;
+var pvpLastCloudError = '';
+var pvpProfileSyncStatus = 'idle'; // idle/uploading/synced/failed
+var pvpProfileSyncPromise = null;
+var pvpProfileSyncError = '';
+var pvpProfileSyncStartedAt = 0;
+var pvpCloudFirstMatchRequested = false;
+var pvpMirrorFallbackRequested = false;
+var pvpMirrorExcludeTierIndex = 0;
+var pvpMatchSessionActive = false; // 只有点击开始匹配后才进入匹配池，确认阵容不等于可匹配
+var pvpCanvas = document.getElementById('pvp-canvas');
+var pvpWidth = 0;
+var pvpHeight = 0;
+var PVP_SCORE_DELTA = 10;
+var PVP_SURRENDER_MIN_SECONDS = 30;
+var pvpPendingSurrenderEnemyAliveCount = null;
+var PVP_RATING_KEY = 'polo_pvp_rating';
+var PVP_DAILY_COUNT_KEY = 'polo_pvp_daily_count';
+var PVP_DAILY_DATE_KEY = 'polo_pvp_daily_date';
+var PVP_RECENT_MIRROR_IDS_KEY = 'polo_pvp_recent_mirror_opponents';
+var PVP_RECENT_MIRROR_LIMIT = 10;
+var pvpRating = 1000;
+
+function getPVPTodayKey() {
+  var d = new Date();
+  return d.getFullYear() + '-' + tcbPad2(d.getMonth() + 1) + '-' + tcbPad2(d.getDate());
+}
+
+function loadPVPRating() {
+  // 兼容旧代码入口：PVP 不再维护独立排位对战积分，统一读取排位积分。
+  if (typeof loadRankScore === 'function') loadRankScore();
+  updatePVPScoreDisplay();
+  // v76：进入排位/加载积分时不再立即触发云端心跳。
+  // 部分低端机 CloudBase 登录态异常会在这里卡死，改为确认阵容/开始匹配后再尝试云端；失败也走本地镜像。
+}
+
+
+function savePVPRating() {
+  // 兼容旧代码入口：实际保存排位积分。
+  if (typeof saveRankScore === 'function') saveRankScore();
+}
+
+function getPVPDailyCount() {
+  try {
+    var today = getPVPTodayKey();
+    var savedDate = localStorage.getItem(PVP_DAILY_DATE_KEY);
+    if (savedDate !== today) return 0;
+    var n = parseInt(localStorage.getItem(PVP_DAILY_COUNT_KEY), 10);
+    return isNaN(n) ? 0 : n;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function setPVPDailyCount(count) {
+  try {
+    localStorage.setItem(PVP_DAILY_DATE_KEY, getPVPTodayKey());
+    localStorage.setItem(PVP_DAILY_COUNT_KEY, String(count));
+  } catch (e) {}
+}
+
+function updatePVPScoreDisplay() {
+  var elScore = document.getElementById('pvp-rank-score');
+  if (elScore) elScore.textContent = '排位积分: ' + rankScore;
+}
+
+function generatePVPPlaceholders() {
+  pvpPlaceholders = [];
+  var enemyCount = 5;
+  var minX = DESIGN_WIDTH / 2 + 30;
+  var maxX = DESIGN_WIDTH - 30;
+  var minY = 30;
+  var maxY = DESIGN_HEIGHT - 30;
+  for (var i = 0; i < enemyCount; i++) {
+    var attempts = 0;
+    var validPos = false;
+    var x, y;
+    while (!validPos && attempts < 50) {
+      x = minX + Math.random() * (maxX - minX);
+      y = minY + Math.random() * (maxY - minY);
+      validPos = true;
+      for (var j = 0; j < pvpPlaceholders.length; j++) {
+        var p = pvpPlaceholders[j];
+        if (Math.abs(x - p.x) < 50 && Math.abs(y - p.y) < 50) {
+          validPos = false;
+          break;
+        }
+      }
+      attempts++;
+    }
+    if (validPos) pvpPlaceholders.push({ x: x, y: y });
+  }
+}
+
+
+function updatePVPConfirmButton() {
+  var btn = document.getElementById('btn-pvp-upload-profile');
+  if (!btn) return;
+  btn.textContent = pvpLineupConfirmed ? '编辑阵容' : '确认阵容';
+  btn.disabled = !!pvpBattleStarted;
+}
+
+
+function getPVPMatchStateForCloud() {
+  if (pvpBattleStarted) return 'in_battle';
+  if (pvpMatchSessionActive || pvpMatchSearchTimer || pvpMatchCountdownTimer) return 'matching';
+  if (pvpLineupConfirmed) return 'confirmed';
+  return 'idle';
+}
+
+function updatePVPCloudMatchState(state) {
+  if (pvpProfileSyncStatus === 'failed') return;
+  if (typeof pvpCloudHeartbeat !== 'function') return;
+  Promise.resolve(pvpCloudHeartbeat(state || getPVPMatchStateForCloud())).catch(function(e) {
+    console.warn('PVP匹配状态同步失败:', e);
+  });
+}
+
+function cancelPVPMatchCountdown() {
+  pvpMatchSessionActive = false;
+  if (pvpMatchCountdownTimer) {
+    clearInterval(pvpMatchCountdownTimer);
+    pvpMatchCountdownTimer = null;
+  }
+  pvpMatchCountdownSeconds = 0;
+  if (pvpMatchSearchTimer) {
+    clearInterval(pvpMatchSearchTimer);
+    pvpMatchSearchTimer = null;
+  }
+  pvpMatchSearchSeconds = 0;
+  pvpCloudMatchElapsed = 0;
+  pvpCloudMatchFallbackAt = 0;
+  pvpCloudMatchInFlight = false;
+  pvpCloudMatchDone = false;
+  pvpCloudFirstMatchRequested = false;
+  pvpMirrorFallbackRequested = false;
+  pvpMirrorExcludeTierIndex = 0;
+}
+
+function stopPVPHeartbeat() {
+  if (pvpHeartbeatTimer) {
+    clearInterval(pvpHeartbeatTimer);
+    pvpHeartbeatTimer = null;
+  }
+}
+
+function startPVPHeartbeat() {
+  stopPVPHeartbeat();
+  if (pvpProfileSyncStatus === 'failed') return;
+  if (typeof pvpCloudHeartbeat !== 'function') return;
+  Promise.resolve(pvpCloudHeartbeat(getPVPMatchStateForCloud())).catch(function(e) {
+    console.warn('PVP心跳失败:', e);
+  });
+  pvpHeartbeatTimer = setInterval(function() {
+    Promise.resolve(pvpCloudHeartbeat(getPVPMatchStateForCloud())).catch(function(e) {
+      console.warn('PVP心跳失败:', e);
+    });
+  }, 15000);
+}
+
+function startPVPBattleFromMatchedOpponent() {
+  cancelPVPMatchCountdown();
+  var countPlayer = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; }).length;
+  if (!countPlayer) { showToast('请先放置玩家角色'); return; }
+  if (!pvpOpponentSnapshot) { showToast('请先匹配对手'); return; }
+  if (!spawnPVPOpponentTeam(pvpOpponentSnapshot)) { showToast('对手阵容无效'); return; }
+  pvpPlaceholders = [];
+  pvpBattleStarted = true;
+  pvpMatchSessionActive = false;
+  updatePVPCloudMatchState('in_battle');
+  pvpResultShown = false;
+  pvpBattleStartTime = Date.now();
+  pvpResultSubmitInProgress = false;
+  pvpBattleSubmitted = false;
+  pvpPendingSurrenderEnemyAliveCount = null;
+  startPVPBattleTimeDisplay();
+  updatePVPConfirmButton();
+  updateAliveCache();
+  updatePVPCount();
+  updatePVPHint();
+  updatePVPOpponentPanel();
+}
+
+function startPVPMatchCountdown(seconds) {
+  cancelPVPMatchCountdown();
+  pvpMatchCountdownSeconds = seconds || 5;
+  updatePVPOpponentPanel();
+  pvpMatchCountdownTimer = setInterval(function() {
+    pvpMatchCountdownSeconds -= 1;
+    updatePVPOpponentPanel();
+    if (pvpMatchCountdownSeconds <= 0) {
+      startPVPBattleFromMatchedOpponent();
+    }
+  }, 1000);
+}
+
+
+function getRecentPVPMirrorOpponentIds() {
+  try {
+    var arr = JSON.parse(localStorage.getItem(PVP_RECENT_MIRROR_IDS_KEY) || '[]') || [];
+    var clean = [];
+    for (var i = 0; i < arr.length; i++) {
+      var id = String(arr[i] || '');
+      if (id && clean.indexOf(id) === -1) clean.push(id);
+    }
+    return clean.slice(0, PVP_RECENT_MIRROR_LIMIT);
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveRecentPVPMirrorOpponentId(id) {
+  id = String(id || '');
+  if (!id) return;
+  try {
+    var arr = getRecentPVPMirrorOpponentIds();
+    var next = [id];
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i] !== id && next.length < PVP_RECENT_MIRROR_LIMIT) next.push(arr[i]);
+    }
+    localStorage.setItem(PVP_RECENT_MIRROR_IDS_KEY, JSON.stringify(next));
+  } catch (e) {}
+}
+
+function hashPVPString(str) {
+  str = String(str || '');
+  var hash = 0;
+  for (var i = 0; i < str.length; i++) {
+    hash = ((hash << 5) - hash) + str.charCodeAt(i);
+    hash = hash & hash;
+  }
+  return Math.abs(hash).toString(36);
+}
+
+function buildPVPOpponentStableId(matchData) {
+  if (!matchData || !matchData.opponent) return '';
+  var opponent = matchData.opponent || {};
+  var id = opponent.mirrorId || opponent.profileId || opponent.profileDocId || opponent.uid || opponent.playerId || '';
+  if (id) {
+    var version = opponent.profileVersion || opponent.updatedAt || opponent.updateTime || '';
+    return String(id) + (version ? '_' + String(version) : '');
+  }
+  var lineup = Array.isArray(opponent.lineup) ? opponent.lineup : [];
+  var base = String(opponent.nickname || 'mirror') + '_' + String(opponent.rating || matchData.rating || 0) + '_' + JSON.stringify(lineup);
+  return 'mirror_' + hashPVPString(base);
+}
+
+function isPVPMirrorFallbackMatch(matchData) {
+  if (!matchData || !matchData.opponent) return false;
+  var source = String(matchData.source || '').toLowerCase();
+  // active_player_mirror 是“真实玩家的阵容快照”，不能按镜像兜底处理，避免朋友联机时位置被随机。
+  if (source.indexOf('active') !== -1 && !matchData.opponent.isRobot) return false;
+  return !!matchData.opponent.isRobot || source === 'mirror' || source === 'self_mirror' || source.indexOf('fallback') !== -1 || source.indexOf('robot') !== -1 || source.indexOf('local_mock') !== -1 || source.indexOf('system') !== -1;
+}
+
+function getPVPMirrorExcludeIdsForRequest() {
+  var recent = getRecentPVPMirrorOpponentIds();
+  var tiers = [10, 5, 3, 1, 0];
+  var n = tiers[Math.max(0, Math.min(pvpMirrorExcludeTierIndex, tiers.length - 1))];
+  return recent.slice(0, n);
+}
+
+function shouldRetryPVPCloudMirrorWithSofterExclude(stableId) {
+  if (!stableId) return false;
+  var excluded = getPVPMirrorExcludeIdsForRequest();
+  if (excluded.indexOf(stableId) === -1) return false;
+  var tiers = [10, 5, 3, 1, 0];
+  if (pvpMirrorExcludeTierIndex >= tiers.length - 1) return false;
+  pvpMirrorExcludeTierIndex += 1;
+  return true;
+}
+
+function generateRandomPVPOpponentPositions(count) {
+  var positions = [];
+  var minX = DESIGN_WIDTH / 2 + 45;
+  var maxX = DESIGN_WIDTH - 45;
+  var minY = 45;
+  var maxY = DESIGN_HEIGHT - 45;
+  var minDist = 58;
+  for (var i = 0; i < count; i++) {
+    var attempts = 0;
+    var valid = false;
+    var x = 0;
+    var y = 0;
+    while (!valid && attempts < 80) {
+      x = minX + Math.random() * (maxX - minX);
+      y = minY + Math.random() * (maxY - minY);
+      valid = true;
+      for (var j = 0; j < positions.length; j++) {
+        var p = positions[j];
+        var dx = x - p.x;
+        var dy = y - p.y;
+        if (dx * dx + dy * dy < minDist * minDist) {
+          valid = false;
+          break;
+        }
+      }
+      attempts++;
+    }
+    if (!valid && pvpPlaceholders && pvpPlaceholders[i]) {
+      x = pvpPlaceholders[i].x;
+      y = pvpPlaceholders[i].y;
+    }
+    positions.push({ x: x, y: y });
+  }
+  return positions;
+}
+
+function randomizePVPOpponentTeamPositions(team) {
+  if (!team || !team.length) return team;
+  var positions = generateRandomPVPOpponentPositions(team.length);
+  var order = [];
+  for (var i = 0; i < positions.length; i++) order.push(i);
+  for (var j = order.length - 1; j > 0; j--) {
+    var k = Math.floor(Math.random() * (j + 1));
+    var tmp = order[j];
+    order[j] = order[k];
+    order[k] = tmp;
+  }
+  for (var t = 0; t < team.length; t++) {
+    var pos = positions[order[t]] || positions[t];
+    if (pos) {
+      team[t].x = pos.x;
+      team[t].y = pos.y;
+    }
+  }
+  return team;
+}
+
+function normalizePVPOpponentTypeId(id) {
+  // 兼容早期测试/机器人里可能出现的旧ID。
+  if (id === 'boomer') return 'bomber';
+  return id;
+}
+
+
+function addPVPScoreCandidatesFromObject(list, obj) {
+  if (!obj) return;
+  list.push(obj.rating);
+  list.push(obj.rankScore);
+  list.push(obj.score);
+  list.push(obj.pvpScore);
+  list.push(obj.opponentRating);
+  list.push(obj.opponentRankScore);
+  list.push(obj.opponentScore);
+  list.push(obj.currentScore);
+  list.push(obj.rank_score);
+  list.push(obj.rank_score_value);
+}
+
+function readPVPScoreFromCandidates(candidates) {
+  for (var i = 0; i < candidates.length; i++) {
+    var raw = candidates[i];
+    if (raw === null || typeof raw === 'undefined' || raw === '') continue;
+    var n = Number(raw);
+    // 对手积分允许为负数；排位积分从 0 起步，但失败后可能显示 -10。
+    if (!isNaN(n)) return Math.floor(n);
+  }
+  return null;
+}
+
+function getPVPOpponentRatingFromMatchData(matchData) {
+  if (!matchData) return null;
+  var opponent = matchData.opponent || {};
+  var candidates = [];
+  addPVPScoreCandidatesFromObject(candidates, opponent);
+  addPVPScoreCandidatesFromObject(candidates, opponent.profile);
+  addPVPScoreCandidatesFromObject(candidates, opponent.pvpProfile);
+  addPVPScoreCandidatesFromObject(candidates, opponent.playerProfile);
+  addPVPScoreCandidatesFromObject(candidates, opponent.userProfile);
+  addPVPScoreCandidatesFromObject(candidates, opponent.user);
+  addPVPScoreCandidatesFromObject(candidates, opponent.player);
+  addPVPScoreCandidatesFromObject(candidates, matchData.opponentProfile);
+  addPVPScoreCandidatesFromObject(candidates, matchData.pvpProfile);
+  addPVPScoreCandidatesFromObject(candidates, matchData.profile);
+  addPVPScoreCandidatesFromObject(candidates, matchData.matchedProfile);
+  addPVPScoreCandidatesFromObject(candidates, matchData.matchedOpponent);
+  addPVPScoreCandidatesFromObject(candidates, matchData.defender);
+  addPVPScoreCandidatesFromObject(candidates, matchData.target);
+  candidates.push(matchData.opponentRating);
+  candidates.push(matchData.opponentRankScore);
+  candidates.push(matchData.opponentScore);
+  return readPVPScoreFromCandidates(candidates);
+}
+
+function buildPVPOpponentSnapshotFromCloud(matchData) {
+  if (!matchData || !matchData.opponent) return null;
+  var opponent = matchData.opponent;
+  var rawLineup = Array.isArray(opponent.lineup) ? opponent.lineup : [];
+  var team = [];
+  var isRobot = !!opponent.isRobot || opponent.uid === 'system_robot';
+  for (var i = 0; i < rawLineup.length && team.length < 5; i++) {
+    var item = rawLineup[i] || {};
+    var id = normalizePVPOpponentTypeId(item.id || item.typeId || item.characterId);
+    var type = CHAR_TYPES.find(function(t) { return t.id === id && t.season !== 'custom' && t.season !== 'hidden'; });
+    if (!type) continue;
+    var rawX = Number(item.x);
+    var rawY = Number(item.y);
+    if (isNaN(rawX)) rawX = 980;
+    if (isNaN(rawY)) rawY = 360;
+    // 真实玩家实时匹配保留对方站位；镜像/兜底对手稍后会重新随机右半场站位。
+    var x = isRobot ? rawX : (DESIGN_WIDTH - rawX);
+    var y = rawY;
+    x = Math.max(DESIGN_WIDTH / 2 + 40, Math.min(DESIGN_WIDTH - 40, x));
+    y = Math.max(40, Math.min(DESIGN_HEIGHT - 40, y));
+    team.push({ typeId: type.id, x: x, y: y });
+  }
+  var mirrorFallback = isPVPMirrorFallbackMatch(matchData);
+  if (mirrorFallback) randomizePVPOpponentTeamPositions(team);
+  return {
+    name: opponent.nickname || '镜像对手',
+    rating: getPVPOpponentRatingFromMatchData(matchData),
+    ratingKnown: getPVPOpponentRatingFromMatchData(matchData) !== null,
+    team: team,
+    mock: false,
+    source: matchData.source || '',
+    uid: opponent.uid || '',
+    profileVersion: opponent.profileVersion || 0,
+    isRobot: isRobot,
+    isMirrorFallback: mirrorFallback,
+    opponentStableId: buildPVPOpponentStableId(matchData)
+  };
+}
+
+function acceptPVPOpponentMatch(matchData) {
+  if (!matchData || !matchData.success) return false;
+  var snapshot = buildPVPOpponentSnapshotFromCloud(matchData);
+  if (!snapshot || !snapshot.team || !snapshot.team.length) return false;
+  if (pvpMatchSearchTimer) {
+    clearInterval(pvpMatchSearchTimer);
+    pvpMatchSearchTimer = null;
+  }
+  pvpMatchSearchSeconds = 0;
+  pvpCloudMatchDone = true;
+  pvpCloudMatchInFlight = false;
+  pvpOpponentSnapshot = snapshot;
+  pvpBattleId = matchData.battleId || ('local_' + Date.now());
+  if (snapshot.isMirrorFallback && snapshot.opponentStableId) saveRecentPVPMirrorOpponentId(snapshot.opponentStableId);
+  // PVP 与人机共用排位积分，云端匹配返回的 profile rating 只用于匹配参考，不覆盖本地排位积分。
+  updatePVPCount();
+  updatePVPHint();
+  updatePVPOpponentPanel();
+  startPVPMatchCountdown(5);
+  return true;
+}
+
+function isPVPCloudMatchAcceptable(phase, data) {
+  if (!data || !data.success || !data.opponent) return false;
+  var source = String(data.source || '').toLowerCase();
+  var myUid = '';
+  try { if (typeof getOrCreateUID === 'function') myUid = String(getOrCreateUID() || ''); } catch (e) {}
+  var opponentUid = String(data.opponent.uid || '');
+  if (myUid && opponentUid && myUid === opponentUid) return false;
+
+  // 真实玩家匹配有些云函数会返回 source: active_player_mirror，
+  // 这里的 mirror 表示“使用对手上传的阵容快照”，不是机器人/本机镜像兜底。
+  // 因此 active 阶段只拒绝明确的机器人/兜底结果，不再因为 source 带 mirror 就拒绝真实玩家。
+  var robotLike = !!data.opponent.isRobot || source.indexOf('robot') !== -1 || source.indexOf('fallback') !== -1 || source.indexOf('local_mock') !== -1 || source.indexOf('system') !== -1;
+  var selfMirrorLike = source === 'mirror' || source === 'self_mirror' || source.indexOf('self') !== -1;
+  var fallbackLike = robotLike || selfMirrorLike;
+
+  if (phase === 'active') {
+    var opState = String(data.opponent.matchState || data.opponent.pvpMatchState || data.opponent.status || '').toLowerCase();
+    var explicitMatching = data.opponent.isMatching === true || data.opponent.matching === true || opState === 'matching' || opState === 'searching';
+    // v56.6：确认阵容不等于可匹配。真实玩家阶段必须看到明确的 matching 标记。
+    if (!explicitMatching) return false;
+    if (fallbackLike) return false;
+  }
+  if (fallbackLike && pvpCloudMatchFallbackAt > 0 && pvpCloudMatchElapsed < pvpCloudMatchFallbackAt) return false;
+  return true;
+}
+
+function requestPVPCloudMatch(phase) {
+  if (phase === 'active' && !pvpMatchSessionActive) return;
+  if (pvpCloudMatchInFlight || pvpCloudMatchDone) return;
+  if (pvpProfileSyncStatus !== 'synced') return;
+  pvpCloudMatchInFlight = true;
+  if (typeof pvpCloudMatchOpponent !== 'function') {
+    pvpCloudMatchInFlight = false;
+    return;
+  }
+  var excludeIds = phase === 'mirror' ? getPVPMirrorExcludeIdsForRequest() : [];
+  Promise.resolve(pvpCloudMatchOpponent(phase, rankScore, excludeIds)).then(function(data) {
+    pvpCloudMatchInFlight = false;
+    if (pvpCloudMatchDone) return;
+    if (!isPVPCloudMatchAcceptable(phase, data)) return;
+    if (phase === 'mirror' && isPVPMirrorFallbackMatch(data)) {
+      var stableId = buildPVPOpponentStableId(data);
+      if (shouldRetryPVPCloudMirrorWithSofterExclude(stableId)) {
+        setTimeout(function() { requestPVPCloudMatch('mirror'); }, 200);
+        return;
+      }
+    }
+    acceptPVPOpponentMatch(data);
+  }).catch(function(e) {
+    pvpCloudMatchInFlight = false;
+    console.warn('PVP云端匹配失败:', e);
+  });
+}
+
+function startMockPVPMatchSearch(seconds) {
+  // 现在保留函数名，实际流程已接云端：先等待真正实时玩家，15~30秒随机进入镜像/机器人兜底。
+  cancelPVPMatchCountdown();
+  pvpMatchSessionActive = true;
+  updatePVPCloudMatchState('matching');
+  pvpOpponentSnapshot = null;
+  pvpBattleId = null;
+  pvpLastCloudError = '';
+  pvpCloudMatchElapsed = 0;
+  pvpCloudMatchFallbackAt = 15 + Math.floor(Math.random() * 16);
+  pvpMatchSearchSeconds = 0;
+  updatePVPCount();
+  updatePVPHint();
+  updatePVPOpponentPanel();
+
+  pvpCloudFirstMatchRequested = false;
+  pvpMirrorFallbackRequested = false;
+  if (pvpProfileSyncStatus === 'synced') {
+    pvpCloudFirstMatchRequested = true;
+    requestPVPCloudMatch('active');
+  }
+  pvpMatchSearchTimer = setInterval(function() {
+    pvpCloudMatchElapsed += 1;
+    pvpMatchSearchSeconds = pvpCloudMatchElapsed;
+    updatePVPHint();
+    updatePVPOpponentPanel();
+
+    if (pvpCloudMatchDone) return;
+    if (pvpProfileSyncStatus === 'failed') {
+      // v76：云端阵容同步失败不再阻塞排位。继续计时，到 15-30 秒后进入本地镜像兜底。
+      if (pvpCloudMatchElapsed === 1) showToast(pvpProfileSyncError || '云端暂不可用，已改用本地镜像匹配');
+    }
+    if (pvpProfileSyncStatus === 'synced' && !pvpCloudFirstMatchRequested) {
+      pvpCloudFirstMatchRequested = true;
+      requestPVPCloudMatch('active');
+    }
+    if (pvpProfileSyncStatus === 'synced' && pvpCloudMatchElapsed % 10 === 0 && pvpCloudMatchElapsed < pvpCloudMatchFallbackAt) {
+      requestPVPCloudMatch('active');
+    }
+    if (pvpCloudMatchElapsed >= pvpCloudMatchFallbackAt && !pvpMirrorFallbackRequested) {
+      pvpMirrorFallbackRequested = true;
+      if (pvpProfileSyncStatus === 'synced') {
+        requestPVPCloudMatch('mirror');
+      }
+      // 到达本次随机兜底时间后才允许进入镜像/机器人兜底；如果云端不可用或云端兜底没有返回，3秒后用本地模拟兜底，避免卡死。
+      setTimeout(function() {
+        if (pvpCloudMatchDone || !pvpMatchSearchTimer) return;
+        if (pvpCloudMatchInFlight && pvpProfileSyncStatus === 'synced') return;
+        clearInterval(pvpMatchSearchTimer);
+        pvpMatchSearchTimer = null;
+        pvpMatchSearchSeconds = 0;
+        pvpOpponentSnapshot = createMockPVPOpponent();
+        if (pvpOpponentSnapshot && pvpOpponentSnapshot.opponentStableId) saveRecentPVPMirrorOpponentId(pvpOpponentSnapshot.opponentStableId);
+        pvpBattleId = 'local_' + Date.now();
+        updatePVPCount();
+        updatePVPOpponentPanel();
+        startPVPMatchCountdown(5);
+      }, pvpProfileSyncStatus === 'synced' ? 3000 : 300);
+    }
+  }, 1000);
+}
+
+function enterPVPMode() {
+  currentGameMode = 'pvp';
+  showCharNumber = false;
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  pvpSelectedType = null;
+  pvpBattleStarted = false;
+  pvpBattleStartTime = 0;
+  stopPVPBattleTimeDisplay();
+  pvpResultShown = false;
+  pvpResultSubmitInProgress = false;
+  pvpBattleSubmitted = false;
+  pvpLineupConfirmed = false;
+  pvpLastConfirmedSnapshot = null;
+  pvpMatchSessionActive = false;
+  cancelPVPMatchCountdown();
+  pvpOpponentSnapshot = null;
+  pvpBattleId = null;
+  pvpLastCloudError = '';
+  pvpProfileSyncStatus = 'idle';
+  pvpProfileSyncPromise = null;
+  pvpProfileSyncError = '';
+  pvpProfileSyncStartedAt = 0;
+  loadPVPRating();
+
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.classList.remove('show');
+    modeSelect.style.display = 'none';
+  }
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  var container = document.getElementById('game-container');
+  if (container) container.classList.add('show');
+  var pvpMode = document.getElementById('pvp-mode');
+  if (pvpMode) {
+    pvpMode.style.display = 'flex';
+    pvpMode.classList.add('show');
+  }
+  var pvpPlayerTitle = document.getElementById('pvp-player-title');
+  if (pvpPlayerTitle) pvpPlayerTitle.textContent = playerName || '玩家';
+  requestAnimationFrame(function() { requestAnimationFrame(initPVPMode); });
+  updatePVPScoreDisplay();
+}
+
+function exitPVPMode() {
+  var wasPVPMatching = !!(pvpMatchSearchTimer || pvpMatchCountdownTimer);
+  if (wasPVPMatching && typeof pvpCloudCancelMatch === 'function') {
+    Promise.resolve(pvpCloudCancelMatch()).catch(function(e) { console.warn('PVP取消匹配失败:', e); });
+  }
+  currentGameMode = 'single';
+  pvpBattleStarted = false;
+  pvpBattleStartTime = 0;
+  stopPVPBattleTimeDisplay();
+  cancelPVPMatchCountdown();
+  stopPVPHeartbeat();
+  characters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  aliveCharacters = [];
+  updateAliveCache();
+  if (typeof soundManager !== 'undefined') soundManager.stopAll();
+  var pvpMode = document.getElementById('pvp-mode');
+  if (pvpMode) {
+    pvpMode.classList.remove('show');
+    pvpMode.style.display = 'none';
+  }
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.style.display = '';
+    modeSelect.classList.add('show');
+  }
+}
+
+function updatePVPScale() {
+  var pvpGameArea = document.getElementById('pvp-game-area');
+  if (!pvpGameArea) return;
+  var rect = pvpGameArea.getBoundingClientRect();
+  var scaleX = rect.width / DESIGN_WIDTH;
+  var scaleY = rect.height / DESIGN_HEIGHT;
+  PVE_SCALE = Math.min(scaleX, scaleY);
+  PVE_SCALE_X = scaleX;
+  PVE_SCALE_Y = scaleY;
+  var canvasWidth = DESIGN_WIDTH * PVE_SCALE;
+  var canvasHeight = DESIGN_HEIGHT * PVE_SCALE;
+  var dpr = window.devicePixelRatio || 1;
+  if (pvpCanvas) {
+    pvpCanvas.width = canvasWidth * dpr;
+    pvpCanvas.height = canvasHeight * dpr;
+    pvpCanvas.style.width = canvasWidth + 'px';
+    pvpCanvas.style.height = canvasHeight + 'px';
+    pvpCanvas.style.position = 'absolute';
+    pvpCanvas.style.left = ((rect.width - canvasWidth) / 2) + 'px';
+    pvpCanvas.style.top = ((rect.height - canvasHeight) / 2) + 'px';
+  }
+  pvpWidth = canvasWidth;
+  pvpHeight = canvasHeight;
+}
+
+function initPVPMode() {
+  updatePVPScale();
+  initSpatialGrid();
+  renderPVPChars();
+  pvpBattleStarted = false;
+  pvpBattleStartTime = 0;
+  stopPVPBattleTimeDisplay();
+  pvpResultShown = false;
+  pvpResultSubmitInProgress = false;
+  pvpBattleSubmitted = false;
+  pvpLineupConfirmed = false;
+  pvpLastConfirmedSnapshot = null;
+  cancelPVPMatchCountdown();
+  updatePVPConfirmButton();
+  pvpPlaceholders = [];
+  generatePVPPlaceholders();
+  updatePVPCount();
+  updatePVPHint();
+  updatePVPOpponentPanel();
+}
+
+function renderPVPChars(filter) {
+  filter = filter || 'all';
+  var container = document.getElementById('pvp-player-chars');
+  if (!container) return;
+  container.innerHTML = '';
+  CHAR_TYPES.forEach(function(type) {
+    if (type.season === 'hidden') return;
+    if (type.season === 'custom') return;
+    var isLocked = typeof isCharUnlocked === 'function' && !isCharUnlocked(type);
+    if (filter !== 'all' && type.season !== filter) return;
+    var card = document.createElement('div');
+    card.className = 'faction-char-card' + (isLocked ? ' locked-char-card' : '');
+    card.dataset.id = type.id;
+    card.dataset.season = type.season || 'S1';
+    var iconHtml = type.icon;
+    var hasImage = imageList.indexOf(type.id) !== -1;
+    if (hasImage) {
+      var img = getCharSkinImage(type.id, 'idle');
+      if (img && img.complete && img.naturalWidth > 0) {
+        iconHtml = '<img src="' + img.src + '" alt="' + type.name + '" style="width:28px;height:28px;border-radius:50%;">';
+      }
+    }
+    var statsHtml = isLocked && typeof getCharUnlockText === 'function' ? getCharUnlockText(type) : ('❤' + type.hp + ' ⚔' + type.atk + ' 📏' + type.range + '<br>' + type.desc);
+    card.innerHTML = '<div class="card-header"><div class="card-icon" style="background:' + type.color + '">' + iconHtml + '</div><div><div class="card-name">' + type.name + (isLocked ? ' 🔒' : '') + '</div><div class="card-type-wrapper"><span class="card-type">' + type.typeName + '</span></div></div></div><div class="card-stats">' + statsHtml + '</div>';
+    card.addEventListener('click', function() {
+      if (isLocked) { if (typeof showCharUnlockPrompt === 'function') showCharUnlockPrompt(type, function(){ renderPVPChars(filter); }); return; }
+      var cards = document.querySelectorAll('#pvp-player-chars .faction-char-card');
+      for (var i = 0; i < cards.length; i++) cards[i].classList.remove('selected');
+      if (pvpSelectedType === type.id) {
+        pvpSelectedType = null;
+      } else {
+        pvpSelectedType = type.id;
+        card.classList.add('selected');
+      }
+      updatePVPHint();
+    });
+    container.appendChild(card);
+  });
+}
+
+function updatePVPHint() {
+  var hint = document.getElementById('pvp-hint');
+  if (!hint) return;
+  if (pvpBattleStarted) {
+    hint.textContent = '排位对战进行中...';
+  } else if (pvpMatchSearchTimer) {
+    if (pvpProfileSyncStatus === 'uploading') {
+      hint.textContent = '正在准备阵容，预计等待15-30秒，已等待' + pvpMatchSearchSeconds + '秒';
+    } else {
+      hint.textContent = '正在匹配对手，预计等待15-30秒，已等待' + pvpMatchSearchSeconds + '秒';
+    }
+  } else if (pvpMatchCountdownTimer) {
+    hint.textContent = '已匹配到对手，' + pvpMatchCountdownSeconds + '秒后自动开始';
+  } else if (pvpLineupConfirmed) {
+    if (pvpProfileSyncStatus === 'uploading') {
+      hint.textContent = '阵容已确认，可以开始匹配；需要调整请点击编辑阵容';
+    } else if (pvpProfileSyncStatus === 'failed') {
+      hint.textContent = '阵容已确认，可以开始匹配；' + (pvpProfileSyncError || '云端不可用时会自动使用本地镜像');
+    } else {
+      hint.textContent = '阵容已确认，可以开始匹配；需要调整请点击编辑阵容';
+    }
+  } else if (pvpSelectedType) {
+    var type = CHAR_TYPES.find(function(t) { return t.id === pvpSelectedType; });
+    hint.textContent = '已选择 ' + (type ? type.name : '') + '，点击左侧场地放置';
+  } else {
+    hint.textContent = '选择角色并放到左侧，完成后点击确认阵容';
+  }
+}
+
+function updatePVPCount() {
+  var countPlayer = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; }).length;
+  var countOpponent = characters.filter(function(c) { return c.faction === 'B' && !c.isSummon && !c.isClone; }).length;
+  if (!pvpBattleStarted && pvpOpponentSnapshot && pvpOpponentSnapshot.team) {
+    countOpponent = pvpOpponentSnapshot.team.length;
+  }
+  var elPlayer = document.getElementById('pvp-player-count');
+  var elOpponent = document.getElementById('pvp-opponent-count');
+  if (elPlayer) elPlayer.textContent = countPlayer;
+  if (elOpponent) elOpponent.textContent = countOpponent;
+}
+
+function clonePVPPlayerSnapshot(snapshot) {
+  if (!snapshot) return null;
+  var team = [];
+  if (snapshot.team && snapshot.team.length) {
+    for (var i = 0; i < snapshot.team.length; i++) {
+      team.push({ typeId: snapshot.team[i].typeId, x: snapshot.team[i].x, y: snapshot.team[i].y });
+    }
+  }
+  return {
+    name: snapshot.name || (playerName || '玩家'),
+    rating: normalizeRankScoreValue(isNaN(Number(snapshot.rating)) ? rankScore : Number(snapshot.rating)),
+    rankScore: normalizeRankScoreValue(isNaN(Number(snapshot.rankScore)) ? (isNaN(Number(snapshot.rating)) ? rankScore : Number(snapshot.rating)) : Number(snapshot.rankScore)),
+    score: normalizeRankScoreValue(isNaN(Number(snapshot.score)) ? (isNaN(Number(snapshot.rating)) ? rankScore : Number(snapshot.rating)) : Number(snapshot.score)),
+    team: team,
+    updatedAt: snapshot.updatedAt || Date.now()
+  };
+}
+
+function buildPVPPlayerSnapshot() {
+  var team = [];
+  var playerChars = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; });
+  for (var i = 0; i < playerChars.length; i++) {
+    team.push({ typeId: playerChars[i].type.id, x: playerChars[i].x, y: playerChars[i].y });
+  }
+  return {
+    name: playerName || '玩家',
+    rating: normalizeRankScoreValue(rankScore),
+    rankScore: normalizeRankScoreValue(rankScore),
+    score: normalizeRankScoreValue(rankScore),
+    team: team,
+    updatedAt: Date.now()
+  };
+}
+
+function createMockPVPOpponent() {
+  var availableTypes = CHAR_TYPES.filter(function(t) {
+    return t.season !== 'hidden' && t.season !== 'custom' && (typeof isCharUnlocked !== 'function' || isCharUnlocked(t));
+  });
+  var used = [];
+  var team = [];
+  var count = 5;
+  var positions = generateRandomPVPOpponentPositions(count);
+  for (var i = 0; i < count && i < positions.length; i++) {
+    var remaining = availableTypes.filter(function(t) { return used.indexOf(t.id) === -1; });
+    if (!remaining.length) break;
+    var type = remaining[Math.floor(Math.random() * remaining.length)];
+    used.push(type.id);
+    team.push({ typeId: type.id, x: positions[i].x, y: positions[i].y });
+  }
+  return {
+    name: '镜像对手',
+    rating: normalizeRankScoreValue(rankScore + Math.floor(Math.random() * 101) - 50),
+    ratingKnown: true,
+    team: team,
+    mock: true,
+    isMirrorFallback: true,
+    opponentStableId: 'local_mock_' + Date.now()
+  };
+}
+
+function updatePVPOpponentPanel() {
+  var nameEl = document.getElementById('pvp-opponent-name');
+  var ratingEl = document.getElementById('pvp-opponent-rating');
+  var statusEl = document.getElementById('pvp-match-status');
+  updatePVPBattleTimeDisplay();
+  if (pvpMatchSearchTimer) {
+    if (nameEl) nameEl.textContent = '匹配中';
+    if (ratingEl) ratingEl.textContent = '积分: --';
+    if (statusEl) {
+      if (pvpProfileSyncStatus === 'failed') {
+        statusEl.textContent = '等待本地镜像';
+      } else {
+        statusEl.textContent = '正在匹配对手';
+      }
+    }
+  } else if (pvpOpponentSnapshot) {
+    if (nameEl) nameEl.textContent = pvpOpponentSnapshot.name || '对手';
+    if (ratingEl) {
+      var opponentRatingKnown = pvpOpponentSnapshot.ratingKnown !== false && pvpOpponentSnapshot.rating !== null && typeof pvpOpponentSnapshot.rating !== 'undefined' && !isNaN(Number(pvpOpponentSnapshot.rating));
+      ratingEl.textContent = opponentRatingKnown ? ('积分: ' + Number(pvpOpponentSnapshot.rating)) : '积分: --';
+    }
+    if (statusEl) {
+      if (pvpMatchCountdownTimer) {
+        statusEl.textContent = '匹配成功，' + pvpMatchCountdownSeconds + '秒后自动开始';
+      } else if (pvpBattleStarted) {
+        statusEl.textContent = '排位对战进行中';
+      } else {
+        statusEl.textContent = pvpOpponentSnapshot.mock ? '本地兜底对手' : '已匹配到玩家阵容';
+      }
+    }
+  } else {
+    if (nameEl) nameEl.textContent = '等待匹配';
+    if (ratingEl) ratingEl.textContent = '积分: --';
+    if (statusEl) {
+      if (pvpProfileSyncStatus === 'failed') {
+        statusEl.textContent = '等待本地镜像';
+      } else {
+        statusEl.textContent = pvpLineupConfirmed ? '阵容已确认，可以开始匹配' : '先确认自己的阵容，再点击开始匹配';
+      }
+    }
+  }
+}
+
+function spawnPVPOpponentTeam(snapshot) {
+  if (!snapshot || !snapshot.team || !snapshot.team.length) return false;
+  // 清理旧对手
+  characters = characters.filter(function(c) { return c.faction !== 'B'; });
+  for (var i = 0; i < snapshot.team.length; i++) {
+    var item = snapshot.team[i];
+    var type = CHAR_TYPES.find(function(t) { return t.id === item.typeId; });
+    if (!type) continue;
+    var modifiedType = Object.assign({}, type);
+    var char = new Character(modifiedType, item.x, item.y, { faction: 'B' });
+    char.spawnAnim = 0;
+    characters.push(char);
+  }
+  updateAliveCache();
+  updatePVPCount();
+  return true;
+}
+
+function restorePVPPreBattleLayout() {
+  var snapshot = clonePVPPlayerSnapshot(pvpLastConfirmedSnapshot);
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  characters = [];
+  if (snapshot && snapshot.team && snapshot.team.length) {
+    for (var i = 0; i < snapshot.team.length; i++) {
+      var item = snapshot.team[i];
+      var type = CHAR_TYPES.find(function(t) { return t.id === item.typeId; });
+      if (!type) continue;
+      var char = new Character(Object.assign({}, type), item.x, item.y, { faction: 'A' });
+      char.spawnAnim = 0;
+      characters.push(char);
+    }
+  }
+  aliveCharacters = characters.filter(function(c) { return c.alive; });
+  pvpBattleStarted = false;
+  pvpBattleStartTime = 0;
+  stopPVPBattleTimeDisplay();
+  pvpResultShown = false;
+  pvpResultSubmitInProgress = false;
+  pvpBattleSubmitted = false;
+  pvpLineupConfirmed = !!(snapshot && snapshot.team && snapshot.team.length);
+  cancelPVPMatchCountdown();
+  pvpOpponentSnapshot = null;
+  pvpBattleId = null;
+  pvpLastCloudError = '';
+  pvpPlaceholders = [];
+  generatePVPPlaceholders();
+  updateAliveCache();
+  updatePVPCount();
+  updatePVPHint();
+  updatePVPOpponentPanel();
+  updatePVPConfirmButton();
+}
+
+function clearPVPField() {
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  pvpBattleStarted = false;
+  pvpBattleStartTime = 0;
+  stopPVPBattleTimeDisplay();
+  pvpResultShown = false;
+  pvpResultSubmitInProgress = false;
+  pvpBattleSubmitted = false;
+  pvpLineupConfirmed = false;
+  pvpLastConfirmedSnapshot = null;
+  cancelPVPMatchCountdown();
+  pvpOpponentSnapshot = null;
+  pvpBattleId = null;
+  pvpProfileSyncStatus = 'idle';
+  pvpProfileSyncPromise = null;
+  pvpProfileSyncError = '';
+  pvpLastCloudError = '';
+  if (!pvpPlaceholders || !pvpPlaceholders.length) generatePVPPlaceholders();
+  updatePVPCount();
+  updatePVPHint();
+  updatePVPOpponentPanel();
+}
+
+function clearPVPPlayerLineupForEdit() {
+  // 编辑阵容时自动清掉己方角色和匹配状态，避免旧阵容残留。
+  characters = characters.filter(function(c) { return c.faction !== 'A'; });
+  aliveCharacters = characters.filter(function(c) { return c.alive; });
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  pvpResultShown = false;
+  cancelPVPMatchCountdown();
+  pvpOpponentSnapshot = null;
+  pvpLastConfirmedSnapshot = null;
+  pvpBattleId = null;
+  pvpProfileSyncStatus = 'idle';
+  pvpProfileSyncPromise = null;
+  pvpProfileSyncError = '';
+  updateAliveCache();
+  updatePVPCount();
+  updatePVPHint();
+  updatePVPOpponentPanel();
+}
+
+function getPVPAliveMainCount(faction) {
+  var count = 0;
+  for (var i = 0; i < characters.length; i++) {
+    var c = characters[i];
+    if (!c || c.faction !== faction || c.isSummon || c.isClone) continue;
+    if (c.alive !== false && (typeof c.hp === 'undefined' || c.hp > 0)) count++;
+  }
+  return count;
+}
+
+function getPVPScoreDeltaForResult(result, enemyAliveSnapshot) {
+  if (result === 'win') {
+    return PVP_SCORE_DELTA + getPVPAliveMainCount('A');
+  }
+  if (result === 'lose') {
+    var enemyAlive = (typeof enemyAliveSnapshot === 'number' && enemyAliveSnapshot >= 0) ? enemyAliveSnapshot : getPVPAliveMainCount('B');
+    return -(PVP_SCORE_DELTA + enemyAlive);
+  }
+  return 0;
+}
+
+function applyLocalPVPRankScoreDelta(result, enemyAliveSnapshot) {
+  var delta = getPVPScoreDeltaForResult(result, enemyAliveSnapshot);
+  addRankScore(delta);
+  updatePVPScoreDisplay();
+  if (typeof updatePVEScoreDisplay === 'function') updatePVEScoreDisplay();
+  return delta;
+}
+
+function queuePendingPVPResult(payload) {
+  try {
+    var key = 'polo_pending_pvp_results';
+    var arr = [];
+    try { arr = JSON.parse(localStorage.getItem(key) || '[]') || []; } catch (e) { arr = []; }
+    arr.push(payload);
+    if (arr.length > 20) arr = arr.slice(arr.length - 20);
+    localStorage.setItem(key, JSON.stringify(arr));
+  } catch (e) {}
+}
+
+function showPVPResultModal(title, message, result) {
+  var modal = document.getElementById('pvp-result-modal');
+  var titleEl = document.getElementById('pvp-result-title');
+  var messageEl = document.getElementById('pvp-result-message');
+  stopPVPBattleTimeDisplay();
+  if (titleEl) titleEl.textContent = title;
+  if (modal) modal.classList.add('show');
+
+  if (result !== 'win' && result !== 'lose') {
+    if (messageEl) messageEl.textContent = '双方同时倒下，本局不计分。';
+    return;
+  }
+
+  if (pvpBattleSubmitted || pvpResultSubmitInProgress) return;
+  pvpResultSubmitInProgress = true;
+  var enemyAliveSnapshot = (result === 'lose' && typeof pvpPendingSurrenderEnemyAliveCount === 'number') ? pvpPendingSurrenderEnemyAliveCount : null;
+  var delta = applyLocalPVPRankScoreDelta(result, enemyAliveSnapshot);
+  pvpPendingSurrenderEnemyAliveCount = null;
+  pvpBattleSubmitted = true;
+  pvpResultSubmitInProgress = false;
+  if (messageEl) {
+    messageEl.textContent = '排位积分' + (delta > 0 ? '+' : '') + delta + '，当前积分 ' + rankScore;
+  }
+}
+
+function openPVPLeaderboardModal() {
+  // 排位对战与人机共用同一个排位积分排行榜，不再读取独立排位对战榜。
+  if (typeof openRankingModal === 'function') {
+    openRankingModal();
+  }
+}
+
+function resetPVPGame() {
+  restorePVPPreBattleLayout();
+  showToast(pvpLineupConfirmed ? '已恢复战前阵容，可以重新匹配' : '已重置排位对战');
+}
+
+function getPVPBattleElapsedSeconds() {
+  if (!pvpBattleStarted || !pvpBattleStartTime) return 0;
+  return Math.floor((Date.now() - pvpBattleStartTime) / 1000);
+}
+
+function formatPVPBattleTime(seconds) {
+  seconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  var m = Math.floor(seconds / 60);
+  var s = seconds % 60;
+  return (m < 10 ? '0' + m : '' + m) + ':' + (s < 10 ? '0' + s : '' + s);
+}
+
+function updatePVPBattleTimeDisplay() {
+  var el = document.getElementById('pvp-battle-time');
+  if (!el) return;
+  if (pvpBattleStarted && pvpBattleStartTime) {
+    var elapsed = getPVPBattleElapsedSeconds();
+    el.textContent = '战斗时间: ' + formatPVPBattleTime(elapsed);
+    el.classList.add('show');
+  } else {
+    el.textContent = '战斗时间: 00:00';
+    el.classList.remove('show');
+  }
+}
+
+function startPVPBattleTimeDisplay() {
+  stopPVPBattleTimeDisplay();
+  updatePVPBattleTimeDisplay();
+  pvpBattleTimerInterval = setInterval(function() {
+    updatePVPBattleTimeDisplay();
+  }, 1000);
+}
+
+function stopPVPBattleTimeDisplay() {
+  if (pvpBattleTimerInterval) {
+    clearInterval(pvpBattleTimerInterval);
+    pvpBattleTimerInterval = null;
+  }
+  updatePVPBattleTimeDisplay();
+}
+
+function canOpenPVPSurrenderConfirm() {
+  if (!pvpBattleStarted) {
+    showToast('战斗还没开始，不能认输');
+    return false;
+  }
+  var elapsed = getPVPBattleElapsedSeconds();
+  if (elapsed < PVP_SURRENDER_MIN_SECONDS) {
+    showToast('战斗开始' + PVP_SURRENDER_MIN_SECONDS + '秒后才能认输');
+    return false;
+  }
+  return true;
+}
+
+function openPVPSurrenderConfirm() {
+  if (!canOpenPVPSurrenderConfirm()) return;
+  pvpPendingSurrenderEnemyAliveCount = getPVPAliveMainCount('B');
+  var tip = document.getElementById('pvp-surrender-tip');
+  if (tip) {
+    tip.textContent = '认输将扣除' + (PVP_SCORE_DELTA + pvpPendingSurrenderEnemyAliveCount) + '点排位积分';
+  }
+  var modal = document.getElementById('pvp-surrender-modal');
+  if (modal) modal.classList.add('show');
+}
+
+function bindPVPEvents() {
+  var filter = document.getElementById('pvp-player-filter');
+  if (filter && !filter.dataset.bound) {
+    filter.dataset.bound = '1';
+    filter.addEventListener('change', function(e) { renderPVPChars(e.target.value); });
+  }
+  if (pvpCanvas && !pvpCanvas.dataset.bound) {
+    pvpCanvas.dataset.bound = '1';
+    pvpCanvas.addEventListener('click', function(e) {
+      if (!pvpSelectedType) { showToast('请先选择一个角色'); return; }
+      if (pvpBattleStarted) { showToast('对战进行中，无法放置角色'); return; }
+      if (pvpLineupConfirmed) { showToast('阵容已确认，请先点击编辑阵容'); return; }
+      var playerChars = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; });
+      if (playerChars.length >= 5) { showToast('最多只能放置5个角色'); return; }
+      var hasSameChar = playerChars.some(function(c) { return c.type.id === pvpSelectedType; });
+      if (hasSameChar) { showToast('不能放置相同角色'); return; }
+      var rect = pvpCanvas.getBoundingClientRect();
+      var x = (e.clientX - rect.left) / PVE_SCALE;
+      var y = (e.clientY - rect.top) / PVE_SCALE;
+      if (x > DESIGN_WIDTH / 2 - 25) { showToast('请放置在左侧己方区域'); return; }
+      var charType = CHAR_TYPES.find(function(t) { return t.id === pvpSelectedType; });
+      if (!charType) return;
+      var char = new Character(Object.assign({}, charType), x, y, { faction: 'A' });
+      char.spawnAnim = 0;
+      characters.push(char);
+      pvpOpponentSnapshot = null;
+      cancelPVPMatchCountdown();
+      updateAliveCache();
+      updatePVPCount();
+      updatePVPHint();
+      updatePVPOpponentPanel();
+    });
+  }
+  var btnUpload = document.getElementById('btn-pvp-upload-profile');
+  if (btnUpload && !btnUpload.dataset.bound) {
+    btnUpload.dataset.bound = '1';
+    btnUpload.addEventListener('click', function() {
+      if (pvpBattleStarted) { showToast('对战进行中，无法编辑阵容'); return; }
+      if (!pvpLineupConfirmed) {
+        var snap = buildPVPPlayerSnapshot();
+        if (!snap.team.length) { showToast('请先放置自己的阵容'); return; }
+        if (snap.team.length !== 5) { showToast('排位对战需要上阵5个角色'); return; }
+        pvpLastConfirmedSnapshot = clonePVPPlayerSnapshot(snap);
+        try { localStorage.setItem('polo_pvp_profile_preview', JSON.stringify(snap)); } catch (e) {}
+        pvpLineupConfirmed = true;
+        pvpProfileSyncStatus = 'uploading';
+        pvpProfileSyncError = '';
+        pvpLastCloudError = '';
+        pvpProfileSyncStartedAt = Date.now();
+        showToast('阵容已确认');
+        updatePVPConfirmButton();
+        updatePVPHint();
+        updatePVPOpponentPanel();
+        pvpProfileSyncPromise = Promise.resolve((typeof pvpCloudUpdateProfile === 'function') ? pvpCloudUpdateProfile(snap, 'confirmed') : null).then(function(data) {
+          updatePVPScoreDisplay();
+          pvpProfileSyncStatus = 'synced';
+          pvpProfileSyncError = '';
+          pvpLastCloudError = '';
+          updatePVPConfirmButton();
+          updatePVPHint();
+          updatePVPOpponentPanel();
+          if (pvpMatchSessionActive) updatePVPCloudMatchState('matching');
+          if (pvpMatchSearchTimer && !pvpCloudFirstMatchRequested) {
+            pvpCloudFirstMatchRequested = true;
+            requestPVPCloudMatch('active');
+          }
+        }).catch(function(e) {
+          console.warn('PVP阵容上传失败:', e);
+          var detail = (typeof formatCloudError === 'function') ? formatCloudError(e) : (e && (e.message || e.errMsg) || '未知错误');
+          // v78：云端同步失败不再把阵容当成失败。确认阵容是本地行为，排位可继续走本地镜像。
+          pvpProfileSyncStatus = 'failed';
+          pvpProfileSyncError = (typeof getPVPCloudFailUserMessage === 'function' ? getPVPCloudFailUserMessage(e) : detail);
+          pvpLastCloudError = detail;
+          try { localStorage.setItem('polo_pvp_last_profile_error', detail); } catch (ignoreProfileErr) {}
+          showToast((typeof getPVPCloudFailUserMessage === 'function' ? getPVPCloudFailUserMessage(e) : '云端阵容同步失败，已改用本地镜像'));
+          updatePVPConfirmButton();
+          updatePVPHint();
+          updatePVPOpponentPanel();
+        });
+      } else {
+        pvpLineupConfirmed = false;
+        pvpLastCloudError = '';
+        pvpProfileSyncStatus = 'idle';
+        pvpProfileSyncPromise = null;
+        pvpProfileSyncError = '';
+        clearPVPPlayerLineupForEdit();
+        updatePVPCloudMatchState('idle');
+        showToast('已进入编辑阵容状态，已清空当前阵容');
+        updatePVPConfirmButton();
+        updatePVPHint();
+        updatePVPOpponentPanel();
+      }
+    });
+  }
+  var btnMatch = document.getElementById('btn-pvp-match');
+  if (btnMatch && !btnMatch.dataset.bound) {
+    btnMatch.dataset.bound = '1';
+    btnMatch.addEventListener('click', function() {
+      var snap = buildPVPPlayerSnapshot();
+      if (!snap.team.length) { showToast('请先放置自己的阵容'); return; }
+      if (snap.team.length !== 5) { showToast('排位对战需要上阵5个角色'); return; }
+      if (!pvpLineupConfirmed) { showToast('请先确认阵容'); return; }
+      if (pvpProfileSyncStatus === 'uploading') {
+        showToast('阵容同步中，请稍候');
+        return;
+      }
+      if (pvpProfileSyncStatus === 'failed' || (typeof isPVPCloudTemporarilyDisabled === 'function' && isPVPCloudTemporarilyDisabled())) {
+        showToast(pvpProfileSyncError || '云端暂不可用，已改用本地镜像匹配');
+        pvpProfileSyncStatus = 'failed';
+        startMockPVPMatchSearch(5);
+        return;
+      }
+      if (pvpBattleStarted) { showToast('对战进行中'); return; }
+      if (pvpMatchSearchTimer) { showToast('正在匹配中'); return; }
+      if (pvpMatchCountdownTimer) { showToast('已匹配成功，等待自动开始'); return; }
+      if (typeof pvpCloudUpdateProfile === 'function') {
+        pvpProfileSyncStatus = 'uploading';
+        updatePVPHint();
+        updatePVPOpponentPanel();
+        Promise.resolve(pvpCloudUpdateProfile(snap, 'matching')).then(function() {
+          pvpProfileSyncStatus = 'synced';
+          pvpProfileSyncError = '';
+          startMockPVPMatchSearch(5);
+        }).catch(function(e) {
+          console.warn('PVP开始匹配前阵容同步失败:', e);
+          pvpProfileSyncStatus = 'failed';
+          pvpProfileSyncError = (typeof getPVPCloudFailUserMessage === 'function') ? getPVPCloudFailUserMessage(e) : ((typeof formatCloudError === 'function') ? formatCloudError(e) : (e && (e.message || e.errMsg) || '未知错误'));
+          updatePVPConfirmButton();
+          updatePVPHint();
+          updatePVPOpponentPanel();
+          showToast((typeof getPVPCloudFailUserMessage === 'function' ? getPVPCloudFailUserMessage(e) : '云端暂不可用，已改用本地镜像匹配'));
+          startMockPVPMatchSearch(5);
+        });
+      } else {
+        startMockPVPMatchSearch(5);
+      }
+    });
+  }
+  var btnStart = document.getElementById('btn-pvp-start');
+  if (btnStart && !btnStart.dataset.bound) {
+    btnStart.dataset.bound = '1';
+    btnStart.addEventListener('click', function() {
+      var countPlayer = characters.filter(function(c) { return c.faction === 'A' && !c.isSummon && !c.isClone; }).length;
+      if (!countPlayer) { showToast('请先放置玩家角色'); return; }
+      if (!pvpOpponentSnapshot) { showToast('请先匹配对手'); return; }
+      if (!spawnPVPOpponentTeam(pvpOpponentSnapshot)) { showToast('对手阵容无效'); return; }
+      pvpPlaceholders = [];
+      pvpBattleStarted = true;
+      pvpBattleStartTime = Date.now();
+      pvpResultShown = false;
+      pvpResultSubmitInProgress = false;
+      pvpBattleSubmitted = false;
+      pvpPendingSurrenderEnemyAliveCount = null;
+      startPVPBattleTimeDisplay();
+      updateAliveCache();
+      updatePVPCount();
+      updatePVPHint();
+        });
+  }
+  var btnClear = document.getElementById('btn-pvp-clear');
+  if (btnClear && !btnClear.dataset.bound) {
+    btnClear.dataset.bound = '1';
+    btnClear.addEventListener('click', function() {
+      if (pvpBattleStarted) { showToast('对战进行中，无法清场'); return; }
+      if (pvpLineupConfirmed) { showToast('请先点击编辑阵容，再清场'); return; }
+      clearPVPField();
+      showToast('已清除排位场地');
+    });
+  }
+  var btnHome = document.getElementById('btn-pvp-home');
+  if (btnHome && !btnHome.dataset.bound) {
+    btnHome.dataset.bound = '1';
+    btnHome.addEventListener('click', function() {
+      if (pvpBattleStarted) {
+        openPVPSurrenderConfirm();
+      } else exitPVPMode();
+    });
+  }
+  var btnSurrender = document.getElementById('btn-pvp-surrender');
+  if (btnSurrender && !btnSurrender.dataset.bound) {
+    btnSurrender.dataset.bound = '1';
+    btnSurrender.addEventListener('click', function() {
+      openPVPSurrenderConfirm();
+    });
+  }
+  var cancel = document.getElementById('btn-pvp-surrender-cancel');
+  if (cancel && !cancel.dataset.bound) {
+    cancel.dataset.bound = '1';
+    cancel.addEventListener('click', function() {
+      var modal = document.getElementById('pvp-surrender-modal');
+      if (modal) modal.classList.remove('show');
+      pvpPendingSurrenderEnemyAliveCount = null;
+    });
+  }
+  var confirm = document.getElementById('btn-pvp-surrender-confirm');
+  if (confirm && !confirm.dataset.bound) {
+    confirm.dataset.bound = '1';
+    confirm.addEventListener('click', function() {
+      var modal = document.getElementById('pvp-surrender-modal');
+      if (modal) modal.classList.remove('show');
+      pvpBattleStarted = false;
+      pvpBattleStartTime = 0;
+      stopPVPBattleTimeDisplay();
+      pvpResultShown = true;
+      showPVPResultModal('失败', '你已认输。', 'lose');
+    });
+  }
+  var resultHome = document.getElementById('btn-pvp-result-home');
+  if (resultHome && !resultHome.dataset.bound) {
+    resultHome.dataset.bound = '1';
+    resultHome.addEventListener('click', function() {
+      var modal = document.getElementById('pvp-result-modal');
+      if (modal) modal.classList.remove('show');
+      exitPVPMode();
+    });
+  }
+  var pvpLeaderboardBtn = document.getElementById('btn-pvp-leaderboard');
+  if (pvpLeaderboardBtn && !pvpLeaderboardBtn.dataset.bound) {
+    pvpLeaderboardBtn.dataset.bound = '1';
+    pvpLeaderboardBtn.addEventListener('click', function() {
+      openPVPLeaderboardModal();
+    });
+  }
+  var resultAgain = document.getElementById('btn-pvp-result-again');
+  if (resultAgain && !resultAgain.dataset.bound) {
+    resultAgain.dataset.bound = '1';
+    resultAgain.addEventListener('click', function() {
+      var modal = document.getElementById('pvp-result-modal');
+      if (modal) modal.classList.remove('show');
+      resetPVPGame();
+    });
+  }
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+  bindPVPEvents();
+});
+
+// ============ 经典模式 ============
+var classicSelectedType = null; // 经典模式选中的角色类型
+
+function enterClassicMode() {
+  // 设置当前游戏模式
+  currentGameMode = 'classic';
+  // 清空之前的数据
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  classicSelectedType = null;
+  // 加载保存的经典模式修改记录
+  loadSavedAttrModsForClassic();
+  // 重置暂停状态
+  paused = false;
+  // 隐藏模式选择首页
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.classList.remove('show');
+    modeSelect.style.display = 'none';
+  }
+  // 隐藏个人模式界面
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  // 显示容器（经典模式在容器内部）
+  var container = document.getElementById('game-container');
+  if (container) container.classList.add('show');
+  // 显示经典模式界面
+  var classicMode = document.getElementById('classic-mode');
+  var pvpMode = document.getElementById('pvp-mode');
+  if (classicMode) {
+    classicMode.style.display = 'flex';
+    classicMode.classList.add('show');
+  }
+  // 初始化经典模式
+  initClassicMode();
+}
+
+function exitClassicMode() {
+// 清空游戏数据
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];  // 设置当前游戏模式回single
+  currentGameMode = 'single';
+  // 隐藏经典模式界面
+  var classicMode = document.getElementById('classic-mode');
+  var pvpMode = document.getElementById('pvp-mode');
+  if (classicMode) {
+    classicMode.classList.remove('show');
+    classicMode.style.display = 'none';
+  }
+  // 不显示沙盒模式界面（保持在首页）
+  var leftPanel = document.getElementById('left-panel');
+  var gameArea = document.getElementById('game-area');
+  var rightPanel = document.getElementById('right-panel');
+  if (leftPanel) leftPanel.classList.remove('show');
+  if (gameArea) gameArea.classList.remove('show');
+  if (rightPanel) rightPanel.classList.remove('show');
+  // 显示模式选择首页
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.style.display = '';
+    modeSelect.classList.add('show');
+  }
+}
+
+function initClassicMode() {
+  // 初始化经典模式canvas尺寸：CSS显示尺寸和内部逻辑尺寸都锁成正方形，避免手机端拉伸压扁。
+  resizeClassicCanvas();
+  // 初始化空间网格（经典模式使用classicWidth/classicHeight）
+  initSpatialGrid();
+  // 生成角色列表
+  renderClassicChars();
+}
+
+function renderClassicChars(filter = 'all') {
+  var container = document.getElementById('classic-char-list');
+  container.innerHTML = '';
+
+  CHAR_TYPES.forEach(type => {
+    // 隐藏赛季的角色不显示
+    if (type.season === 'hidden') return;
+    var isLocked = typeof isCharUnlocked === 'function' && !isCharUnlocked(type);
+    // 筛选逻辑
+    if (filter !== 'all' && type.season !== filter) return;
+    var card = document.createElement('div');
+    card.className = 'char-card' + (isLocked ? ' locked-char-card' : '');
+    card.dataset.id = type.id;
+    card.dataset.season = type.season || 'S1';
+
+    // 判断是否使用图片（使用皮肤系统）
+    var iconHtml = type.icon;
+    var hasImage = imageList.indexOf(type.id) !== -1;
+    if (hasImage) {
+      var img = getCharSkinImage(type.id, 'idle');
+      if (img && img.complete && img.naturalWidth > 0) {
+        iconHtml = `<img src="${img.src}" alt="${type.name}" style="width:28px;height:28px;border-radius:50%;">`;
+      } else if (img) {
+        iconHtml = type.icon;
+        img.onload = () => {
+          var cardIcon = card.querySelector('.card-icon');
+          if (cardIcon) {
+            cardIcon.innerHTML = `<img src="${img.src}" alt="${type.name}" style="width:28px;height:28px;border-radius:50%;">`;
+          }
+        };
+      }
+    }
+
+    card.innerHTML = `
+      <div class="card-header">
+        <div class="card-icon" style="background:${type.color}">${iconHtml}</div>
+        <div>
+          <div class="card-name">${type.name}${isLocked ? ' 🔒' : ''}</div>
+          <div class="card-type-wrapper">
+            <span class="card-type">${type.typeName}</span>
+            <span class="char-card-edit classic-edit-btn">修改</span>
+          </div>
+        </div>
+      </div>
+      <div class="card-stats">
+        ${isLocked && typeof getCharUnlockText === 'function' ? getCharUnlockText(type) : ('❤' + type.hp + ' ⚔' + type.atk + ' 📏' + type.range + '<br>' + type.desc)}
+      </div>
+    `;
+
+    // 点击选中（排除修改按钮）
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('.classic-edit-btn')) return;
+      if (isLocked) { if (typeof showCharUnlockPrompt === 'function') showCharUnlockPrompt(type, function(){ renderClassicChars(filter); }); return; }
+      document.querySelectorAll('#classic-char-list .char-card').forEach(c => c.classList.remove('selected'));
+      if (classicSelectedType === type.id) {
+        classicSelectedType = null;
+      } else {
+        classicSelectedType = type.id;
+        card.classList.add('selected');
+      }
+      updateClassicHint();
+    });
+
+    // 修改按钮点击事件
+    var editBtn = card.querySelector('.classic-edit-btn');
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isLocked) { if (typeof showCharUnlockPrompt === 'function') showCharUnlockPrompt(type, function(){ renderClassicChars(filter); }); return; }
+      showAttrModal(type, card);
+    });
+
+    container.appendChild(card);
+  });
+}
+
+function updateClassicHint() {
+  var hint = document.getElementById('classic-hint');
+  if (classicSelectedType) {
+    var type = CHAR_TYPES.find(t => t.id === classicSelectedType);
+    hint.textContent = `已选择: ${type.name}`;
+  } else {
+    hint.textContent = '选择左侧角色，点击场地放置';
+  }
+}
+
+function updateClassicStats() {
+  var stats = document.getElementById('classic-stats');
+  stats.textContent = `角色数: ${characters.length}`;
+}
+
+// 经典模式canvas点击放置角色
+if (classicCanvas) {
+  classicCanvas.addEventListener('click', (e) => {
+    if (currentGameMode !== 'classic') return;
+    if (!classicSelectedType) {
+      showToast('请先选择一个角色');
+      return;
+    }
+
+    var rect = classicCanvas.getBoundingClientRect();
+    var x = e.clientX - rect.left;
+    var y = e.clientY - rect.top;
+
+    var charType = CHAR_TYPES.find(t => t.id === classicSelectedType);
+    if (!charType) return;
+
+    // 应用经典模式修改后的属性
+    var modifiedType = Object.assign({}, charType);
+    if (classic_Modifications[charType.id]) {
+      modifiedType.hp = classic_Modifications[charType.id].hp;
+      modifiedType.atk = classic_Modifications[charType.id].atk;
+      modifiedType.range = classic_Modifications[charType.id].range;
+      modifiedType.critChance = classic_Modifications[charType.id].critChance;
+      modifiedType.cooldown = classic_Modifications[charType.id].cooldown;
+    }
+
+    // 边界限制（考虑血条高度）
+    var r = modifiedType.radius || 25;
+    var topMargin = r * 2 + 16; // 血条高度约66px
+    if (x < r) x = r;
+    if (x > classicWidth - r) x = classicWidth - r;
+    if (y < topMargin) y = topMargin;
+    if (y > classicHeight - r) y = classicHeight - r;
+
+    var char = new Character(modifiedType, x, y);
+    if (paused) char.spawnAnim = 0;
+    characters.push(char);
+    updateAliveCache();
+    updateClassicStats();
+  });
+}
+
+// 经典模式按钮事件
+document.getElementById('btn-classic-pause').addEventListener('click', () => {
+  paused = !paused;
+  document.getElementById('btn-classic-pause').textContent = paused ? '继续' : '暂停';
+  document.getElementById('btn-classic-pause').classList.toggle('active', paused);
+});
+
+document.getElementById('btn-classic-clear').addEventListener('click', () => {
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+    if (typeof pendingActions !== 'undefined') pendingActions = [];
+  updateClassicStats();
+});
+
+document.getElementById('btn-classic-home').addEventListener('click', () => {
+  exitClassicMode();
+});
+
+// 经典模式：隐藏/显示序号
+var btnClassicToggleNumber = document.getElementById('btn-classic-toggle-number');
+btnClassicToggleNumber.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  showCharNumber = !showCharNumber;
+  btnClassicToggleNumber.textContent = showCharNumber ? '隐藏序号' : '显示序号';
+});
+
+// 经典模式筛选器事件
+document.getElementById('classic-season-filter').addEventListener('change', (e) => {
+  renderClassicChars(e.target.value);
+});
+
+// 强制横屏（移动端竖屏时自动旋转）
+function forceLandscape() {
+  // 如果输入框正在聚焦，跳过（避免软键盘弹出导致布局错乱）
+  if (isInputFocused) return;
+
+  var container = document.getElementById('game-container');
+  var modeSelect = document.getElementById('mode-select');
+  var factionMode = document.getElementById('faction-mode');
+  var classicMode = document.getElementById('classic-mode');
+  var pvpMode = document.getElementById('pvp-mode');
+  var customMode = document.getElementById('custom-mode');
+  var isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+  var isPortrait = window.innerHeight > window.innerWidth;
+
+  if (isMobile && isPortrait) {
+    if (container) container.classList.add('forced-landscape');
+    if (modeSelect) modeSelect.classList.add('forced-landscape');
+    if (factionMode) factionMode.classList.add('forced-landscape');
+    if (classicMode) classicMode.classList.add('forced-landscape');
+    if (pvpMode) pvpMode.classList.add('forced-landscape');
+    if (customMode) customMode.classList.add('forced-landscape');
+  } else {
+    if (container) container.classList.remove('forced-landscape');
+    if (modeSelect) modeSelect.classList.remove('forced-landscape');
+    if (factionMode) factionMode.classList.remove('forced-landscape');
+    if (classicMode) classicMode.classList.remove('forced-landscape');
+    if (pvpMode) pvpMode.classList.remove('forced-landscape');
+    if (customMode) customMode.classList.remove('forced-landscape');
+  }
+}
+
+// 初始化和窗口变化时检测
+forceLandscape();
+window.addEventListener('resize', forceLandscape);
+window.addEventListener('orientationchange', () => {
+  if (!isInputFocused) {
+    setTimeout(forceLandscape, 100);
+  }
+});
+
+// 为所有输入框添加focus/blur事件，防止软键盘触发resize
+var allInputs = document.querySelectorAll('input[type="number"]');
+allInputs.forEach(input => {
+  input.addEventListener('focus', () => {
+    isInputFocused = true;
+  });
+  input.addEventListener('blur', () => {
+    isInputFocused = false;
+    // 键盘收起后延迟重新计算布局
+    setTimeout(() => {
+      resizeCanvas();
+      forceLandscape();
+    }, 100);
+  });
+});
+
+// APK模式检测（WebView环境）

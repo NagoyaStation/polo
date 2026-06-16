@@ -1,0 +1,5051 @@
+// UI模块 - 界面生成、事件处理、金手指、自制角色、分享导入
+
+// ============ UI生成函数 ============
+// ============ 生成左侧角色卡片 ============
+var leftPanel = document.getElementById('left-panel');
+var currentSeasonFilter = 'all'; // 当前筛选的赛季（默认全部）
+
+function showCharUnlockPrompt(type, onUnlocked) {
+  if (!type) return;
+  var unlockText = typeof getCharUnlockText === 'function' ? getCharUnlockText(type) : '后续自动解锁';
+  if (!type.unlockByAd) {
+    showToast(type.name + '将于' + unlockText);
+    return;
+  }
+
+  var old = document.getElementById('char-unlock-ad-modal');
+  if (old && old.parentNode) old.parentNode.removeChild(old);
+
+  var modal = document.createElement('div');
+  modal.id = 'char-unlock-ad-modal';
+  modal.className = 'modal show';
+  modal.style.zIndex = '9999';
+  var unlockDesc = type.unlockDesc || ((unlockText || '后续') + '之后全服会自动解锁“' + type.name + '”，大家也可以通过观看激励广告提前解锁体验。');
+  modal.innerHTML = `
+    <div class="modal-content" style="max-width:420px;text-align:center;padding:22px 18px;background:#fff;color:#111;">
+      <div style="font-size:24px;font-weight:800;margin-bottom:10px;color:#111;">${type.name}暂未解锁</div>
+      <div style="font-size:15px;line-height:1.8;color:#111;margin-bottom:16px;text-align:left;">
+        <b>解锁时间：${unlockText}</b><br>
+        ${unlockDesc}
+      </div>
+      <button id="char-unlock-watch-ad-btn" style="width:100%;padding:12px 14px;border:0;border-radius:12px;background:linear-gradient(135deg,#ffd36a,#ff9f43);color:#2b1600;font-size:16px;font-weight:800;">观看激励广告</button>
+      <button id="char-unlock-close-btn" style="margin-top:10px;width:100%;padding:10px 14px;border:1px solid rgba(0,0,0,0.18);border-radius:12px;background:#f4f4f4;color:#111;font-size:14px;">稍后再说</button>
+    </div>
+  `;
+  document.body.appendChild(modal);
+
+  function closeUnlockModal() {
+    if (modal && modal.parentNode) modal.parentNode.removeChild(modal);
+  }
+
+  modal.addEventListener('click', function(e) {
+    if (e.target === modal) closeUnlockModal();
+  });
+
+  var closeBtn = document.getElementById('char-unlock-close-btn');
+  if (closeBtn) closeBtn.addEventListener('click', closeUnlockModal);
+
+  var adBtn = document.getElementById('char-unlock-watch-ad-btn');
+  if (adBtn) adBtn.addEventListener('click', function() {
+    if (adBtn.disabled) return;
+    if (!adService || !adService.isSDKReady || !adService.isSDKReady()) {
+      showToast('广告功能暂不可用，可以联系作者处理');
+      return;
+    }
+    adBtn.disabled = true;
+    adBtn.textContent = '广告加载中...';
+    adService.isAdSupported(AD_TYPE.REWARD_VIDEO).then(function(supported) {
+      if (!supported) {
+        adBtn.disabled = false;
+        adBtn.textContent = '观看激励广告';
+        showToast('当前环境不支持激励视频，可以联系作者处理');
+        return;
+      }
+      // 提前解锁在广告开始播放时先写入，避免平台奖励回调偶发异常导致玩家看完广告拿不到角色。
+      if (typeof unlockCharEarly === 'function') unlockCharEarly(type);
+      if (typeof onUnlocked === 'function') onUnlocked();
+      adService.showRewardVideoAd(function(success, status) {
+        adBtn.disabled = false;
+        adBtn.textContent = '观看激励广告';
+        if (status === AD_STATUS.FAILED) {
+          showToast('广告播放失败，请稍后重试或联系作者');
+          return;
+        }
+        showToast(type.name + '已提前解锁');
+        closeUnlockModal();
+      });
+    }).catch(function() {
+      adBtn.disabled = false;
+      adBtn.textContent = '观看激励广告';
+      showToast('广告加载失败，请稍后重试或联系作者');
+    });
+  });
+}
+
+
+CHAR_TYPES.forEach(type => {
+  var card = document.createElement('div');
+  card.className = 'char-card';
+  card.dataset.id = type.id;
+  card.dataset.season = type.season || 'S1'; // 添加赛季标记
+  var isLocked = typeof isCharUnlocked === 'function' && !isCharUnlocked(type);
+  if (isLocked) card.classList.add('locked-char-card');
+
+  // 判断是否使用图片图标（sleepy除外，使用皮肤系统）
+  var iconHtml = '';
+  var hasImage = imageList.indexOf(type.id) !== -1;
+  if (hasImage) {
+    var img = getCharSkinImage(type.id, 'idle');
+    if (img && img.complete && img.naturalWidth > 0) {
+      iconHtml = `<img src="${img.src}" alt="${type.name}">`;
+    } else if (img) {
+      // 图片未加载完成时先用emoji，等图片加载后更新
+      iconHtml = type.icon;
+      img.onload = () => {
+        var cardIcon = card.querySelector('.card-icon');
+        if (cardIcon) {
+          cardIcon.innerHTML = `<img src="${img.src}" alt="${type.name}">`;
+        }
+      };
+    } else {
+      // 图片未定义，使用emoji
+      iconHtml = type.icon;
+    }
+  } else {
+    iconHtml = type.icon;
+  }
+
+  card.innerHTML = `
+    <div class="card-header">
+      <div class="card-icon" style="background:${type.color}">${iconHtml}</div>
+      <div>
+        <div class="card-name">${type.name}${isLocked ? ' 🔒' : ''}</div>
+        <div class="card-type-wrapper">
+          <span class="card-type">${type.typeName}</span>
+          <span class="char-card-edit">修改</span>
+        </div>
+      </div>
+    </div>
+    <div class="card-stats">
+      ${isLocked ? getCharUnlockText(type) : ('❤' + type.hp + ' ⚔' + type.atk + ' 📏' + type.range + '<br>' + type.desc)}
+    </div>
+  `;
+
+  // 点击选中
+  card.addEventListener('click', (e) => {
+    // 如果点击的是修改按钮，不处理选中逻辑
+    if (e.target.classList.contains('char-card-edit')) return;
+    e.stopPropagation();
+    if (isLocked) { showCharUnlockPrompt(type, function(){ renderSandboxChars(); }); return; }
+    document.querySelectorAll('.char-card').forEach(c => c.classList.remove('selected'));
+    if (selectedType === type.id) {
+      selectedType = null;
+    } else {
+      selectedType = type.id;
+      card.classList.add('selected');
+    }
+    updateHint();
+  });
+
+  // 修改按钮点击事件
+  var editBtn = card.querySelector('.char-card-edit');
+  editBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    showAttrModal(type, card);
+  });
+  editBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    showAttrModal(type, card);
+  });
+
+  leftPanel.appendChild(card);
+});
+
+// 赛季筛选功能
+var seasonFilter = document.getElementById('season-filter');
+seasonFilter.addEventListener('change', (e) => {
+  currentSeasonFilter = e.target.value;
+  document.querySelectorAll('.char-card').forEach(card => {
+    // 隐藏赛季的角色不显示
+    if (card.dataset.season === 'hidden') {
+      card.style.display = 'none';
+    } else if (currentSeasonFilter === 'all' || card.dataset.season === currentSeasonFilter) {
+      card.style.display = '';
+    } else {
+      card.style.display = 'none';
+    }
+  });
+  // 清除选中状态
+  document.querySelectorAll('.char-card').forEach(c => c.classList.remove('selected'));
+  selectedType = null;
+  updateHint();
+});
+
+// 重新渲染乱战模式角色列表（包含自制角色）
+function renderSandboxChars() {
+  var leftPanel = document.getElementById('left-panel');
+  if (!leftPanel) return;
+  
+  // 保留标题和筛选器，只清除角色卡片
+  var title = leftPanel.querySelector('h3');
+  var filter = leftPanel.querySelector('.season-select');
+  leftPanel.innerHTML = '';
+  if (title) leftPanel.appendChild(title);
+  if (filter) leftPanel.appendChild(filter);
+  
+  // 重新生成所有角色卡片（排除隐藏赛季）
+  CHAR_TYPES.filter(type => type.season !== 'hidden').forEach(type => {
+    var card = document.createElement('div');
+    card.className = 'char-card';
+    card.dataset.id = type.id;
+    card.dataset.season = type.season || 'S1';
+    var isLocked = typeof isCharUnlocked === 'function' && !isCharUnlocked(type);
+    if (isLocked) card.classList.add('locked-char-card');
+    
+    // 判断是否使用图片图标（使用皮肤系统）
+    var iconHtml = '';
+    var hasImage = imageList.indexOf(type.id) !== -1;
+    if (hasImage) {
+      var img = getCharSkinImage(type.id, 'idle');
+      if (img && img.complete && img.naturalWidth > 0) {
+        iconHtml = `<img src="${img.src}" alt="${type.name}">`;
+      } else if (img) {
+        iconHtml = type.icon;
+        img.onload = () => {
+          var cardIcon = card.querySelector('.card-icon');
+          if (cardIcon) {
+            cardIcon.innerHTML = `<img src="${img.src}" alt="${type.name}">`;
+          }
+        };
+      } else {
+        iconHtml = type.icon;
+      }
+    } else {
+      iconHtml = type.icon;
+    }
+    
+    card.innerHTML = `
+      <div class="card-header">
+        <div class="card-icon" style="background:${type.color}">${iconHtml}</div>
+        <div>
+          <div class="card-name">${type.name}${isLocked ? ' 🔒' : ''}</div>
+          <div class="card-type-wrapper">
+            <span class="card-type">${type.typeName}</span>
+            <span class="char-card-edit">修改</span>
+          </div>
+        </div>
+      </div>
+      <div class="card-stats">
+        ${isLocked ? getCharUnlockText(type) : ('❤' + type.hp + ' ⚔' + type.atk + ' 📏' + type.range + '<br>' + type.desc)}
+      </div>
+    `;
+    
+    // 点击选中
+    card.addEventListener('click', (e) => {
+      if (e.target.classList.contains('char-card-edit')) return;
+      e.stopPropagation();
+      if (isLocked) { showCharUnlockPrompt(type, function(){ renderSandboxChars(); }); return; }
+      document.querySelectorAll('.char-card').forEach(c => c.classList.remove('selected'));
+      if (selectedType === type.id) {
+        selectedType = null;
+      } else {
+        selectedType = type.id;
+        card.classList.add('selected');
+      }
+      updateHint();
+    });
+    
+    // 修改按钮点击事件
+    var editBtn = card.querySelector('.char-card-edit');
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      showAttrModal(type, card);
+    });
+    
+    leftPanel.appendChild(card);
+  });
+}
+
+// ============ 属性面板功能 ============
+var modal = document.getElementById('char-modal');
+var modalIcon = document.getElementById('modal-icon');
+var modalTitle = document.getElementById('modal-title');
+var modalType = document.getElementById('modal-type');
+var modalSave = document.getElementById('modal-save');
+var modalReset = document.getElementById('modal-reset');
+var modalClose = document.getElementById('modal-close');
+
+var currentEditType = null;
+var currentEditCard = null;
+var currentEditField = null;
+var factionEditFaction = null; // 阵营模式下编辑的阵营 ('A' 或 'B')
+
+// 默认值备份
+var DEFAULT_STATS = {};
+CHAR_TYPES.forEach(t => {
+  DEFAULT_STATS[t.id] = { hp: t.hp, atk: t.atk, range: t.range, critChance: t.critChance, cooldown: t.cooldown };
+});
+
+function showAttrModal(type, card, faction = null) {
+  currentEditType = type;
+  currentEditCard = card;
+  factionEditFaction = faction;
+
+  // 设置图标（使用皮肤系统）
+  var hasImage = imageList.indexOf(type.id) !== -1;
+  if (hasImage) {
+    var img = getCharSkinImage(type.id, 'idle');
+    if (img && img.complete && img.naturalWidth > 0) {
+      modalIcon.innerHTML = `<img src="${img.src}" alt="${type.name}">`;
+    } else {
+      modalIcon.innerHTML = type.icon;
+    }
+  } else {
+    modalIcon.innerHTML = type.icon;
+  }
+  modalIcon.style.background = type.color;
+  modalTitle.textContent = type.name;
+  modalType.textContent = type.typeName;
+
+  // 设置当前值到可点击区域
+  var hpValue = modal.querySelector('[data-field="hp"]');
+  var atkValue = modal.querySelector('[data-field="atk"]');
+  var rangeValue = modal.querySelector('[data-field="range"]');
+  var critValue = modal.querySelector('[data-field="critChance"]');
+  var cooldownValue = modal.querySelector('[data-field="cooldown"]');
+
+  // 阵营模式下显示阵营修改后的值
+  var displayStats = DEFAULT_STATS[type.id];
+  if (currentGameMode === 'faction' && faction) {
+    var modifications = faction === 'A' ? factionA_Modifications : factionB_Modifications;
+    if (modifications[type.id]) {
+      displayStats = modifications[type.id];
+    }
+  } else if (currentGameMode === 'classic') {
+    // 经典模式：优先使用经典模式修改记录，否则使用默认值（暴击率为0%）
+    if (classic_Modifications[type.id]) {
+      displayStats = classic_Modifications[type.id];
+    } else {
+      displayStats = { hp: type.hp, atk: type.atk, range: type.range, critChance: 0, cooldown: type.cooldown };
+    }
+  } else {
+    displayStats = { hp: type.hp, atk: type.atk, range: type.range, critChance: type.critChance, cooldown: type.cooldown };
+  }
+
+  if (hpValue) hpValue.textContent = displayStats.hp;
+  if (atkValue) atkValue.textContent = displayStats.atk;
+  if (rangeValue) rangeValue.textContent = displayStats.range;
+  if (critValue) critValue.textContent = displayStats.critChance;
+  if (cooldownValue) cooldownValue.textContent = displayStats.cooldown;
+
+  modal.classList.add('show');
+}
+
+function closeModal() {
+  modal.classList.remove('show');
+  currentEditType = null;
+  currentEditCard = null;
+  factionEditFaction = null;
+}
+
+function updateCardStats(card, type) {
+  var statsDiv = card.querySelector('.card-stats');
+  if (statsDiv) {
+    statsDiv.innerHTML = `❤${type.hp} ⚔${type.atk} 📏${type.range}<br>${type.desc}`;
+  }
+}
+
+modalSave.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!currentEditType || !currentEditCard) return;
+
+  var hpEl = modal.querySelector('[data-field="hp"]');
+  var atkEl = modal.querySelector('[data-field="atk"]');
+  var rangeEl = modal.querySelector('[data-field="range"]');
+  var critEl = modal.querySelector('[data-field="critChance"]');
+  var cooldownEl = modal.querySelector('[data-field="cooldown"]');
+
+  var newHp = Math.max(1, parseInt(hpEl.textContent) || DEFAULT_STATS[currentEditType.id].hp);
+  var newAtk = Math.max(1, parseInt(atkEl.textContent) || DEFAULT_STATS[currentEditType.id].atk);
+  var newRange = Math.max(10, parseInt(rangeEl.textContent) || DEFAULT_STATS[currentEditType.id].range);
+  var newCrit = Math.max(0, Math.min(100, parseInt(critEl.textContent) || 0));
+  var newCooldown = Math.max(10, parseInt(cooldownEl.textContent) || DEFAULT_STATS[currentEditType.id].cooldown);
+
+  var mods = {
+    hp: newHp,
+    atk: newAtk,
+    range: newRange,
+    critChance: newCrit,
+    cooldown: newCooldown
+  };
+
+  // 阵营模式下保存到阵营修改记录
+  if (currentGameMode === 'faction' && factionEditFaction) {
+    var modifications = factionEditFaction === 'A' ? factionA_Modifications : factionB_Modifications;
+    modifications[currentEditType.id] = mods;
+    // 保存到localStorage
+    saveAttrModifications('faction_' + factionEditFaction, currentEditType.id, mods);
+  } else if (currentGameMode === 'classic') {
+    // 经典模式保存到经典模式修改记录
+    classic_Modifications[currentEditType.id] = mods;
+    // 保存到localStorage
+    saveAttrModifications('classic', currentEditType.id, mods);
+  } else {
+    // 乱战模式直接修改角色类型
+    currentEditType.hp = newHp;
+    currentEditType.atk = newAtk;
+    currentEditType.range = newRange;
+    currentEditType.critChance = newCrit;
+    currentEditType.cooldown = newCooldown;
+    // 保存到localStorage
+    saveAttrModifications('sandbox', currentEditType.id, mods);
+  }
+
+  updateCardStats(currentEditCard, currentEditType);
+  closeModal();
+});
+
+modalReset.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!currentEditType || !currentEditCard) return;
+
+  var defaults = DEFAULT_STATS[currentEditType.id];
+
+  // 阵营模式下清空阵营修改记录
+  if (currentGameMode === 'faction' && factionEditFaction) {
+    var modifications = factionEditFaction === 'A' ? factionA_Modifications : factionB_Modifications;
+    delete modifications[currentEditType.id];
+    // 从localStorage删除
+    deleteAttrModification('faction_' + factionEditFaction, currentEditType.id);
+  } else if (currentGameMode === 'classic') {
+    // 经典模式清空经典模式修改记录
+    delete classic_Modifications[currentEditType.id];
+    // 从localStorage删除
+    deleteAttrModification('classic', currentEditType.id);
+  } else {
+    // 乱战模式直接修改角色类型
+    currentEditType.hp = defaults.hp;
+    currentEditType.atk = defaults.atk;
+    currentEditType.range = defaults.range;
+    currentEditType.critChance = defaults.critChance;
+    currentEditType.cooldown = defaults.cooldown;
+    // 从localStorage删除
+    deleteAttrModification('sandbox', currentEditType.id);
+  }
+
+  var hpEl = modal.querySelector('[data-field="hp"]');
+  var atkEl = modal.querySelector('[data-field="atk"]');
+  var rangeEl = modal.querySelector('[data-field="range"]');
+  var critEl = modal.querySelector('[data-field="critChance"]');
+  var cooldownEl = modal.querySelector('[data-field="cooldown"]');
+  if (hpEl) hpEl.textContent = defaults.hp;
+  if (atkEl) atkEl.textContent = defaults.atk;
+  if (rangeEl) rangeEl.textContent = defaults.range;
+  // 经典模式暴击显示为0%（重置后）
+  if (critEl) critEl.textContent = currentGameMode === 'classic' ? 0 : defaults.critChance;
+  if (cooldownEl) cooldownEl.textContent = defaults.cooldown;
+
+  updateCardStats(currentEditCard, currentEditType);
+});
+
+modalClose.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  closeModal();
+});
+
+// 点击背景关闭
+modal.addEventListener('click', (e) => {
+  if (e.target === modal) closeModal();
+});
+
+// 修改面板数值点击打开小键盘
+modal.querySelectorAll('.cheat-value[data-field]').forEach(el => {
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    var field = el.dataset.field;
+    var max = parseInt(el.dataset.max);
+    var labelText = el.parentElement.querySelector('label').textContent;
+    showNumpad(field, el.textContent, max, labelText);
+  });
+});
+
+// ============ 皮肤选择面板 ============
+var skinModal = document.getElementById('skin-modal');
+var skinGrid = document.getElementById('skin-grid');
+var skinModalClose = document.getElementById('skin-modal-close');
+var skinBtn = document.getElementById('modal-skin-btn');
+var skinModalConfirm = document.getElementById('skin-modal-confirm');
+var skinModalCancel = document.getElementById('skin-modal-cancel');
+
+// 预览模式的临时皮肤选择
+var skinPreviewCharId = null;
+var skinPreviewIndex = null;
+var skinOriginalIndex = null; // 用于取消时恢复
+
+// 皮肤按钮点击
+skinBtn.addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  if (!currentEditType) return;
+  openSkinModal(currentEditType.id);
+});
+
+// 关闭皮肤面板（点击X）
+skinModalClose.addEventListener('click', function() {
+  cancelSkinSelection();
+});
+
+// 点击背景关闭（取消选择）
+skinModal.addEventListener('click', function(e) {
+  if (e.target === skinModal) {
+    cancelSkinSelection();
+  }
+});
+
+// 取消按钮
+skinModalCancel.addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  cancelSkinSelection();
+});
+
+// 确认按钮
+skinModalConfirm.addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  confirmSkinSelection();
+});
+
+// 打开皮肤选择面板
+function openSkinModal(charId) {
+  skinGrid.innerHTML = '';
+  var skins = getSkinsForChar(charId);
+  var currentSkinIndex = getCurrentSkinIndex(charId);
+
+  // 记录原始选择（用于取消）
+  skinPreviewCharId = charId;
+  skinPreviewIndex = currentSkinIndex;
+  skinOriginalIndex = currentSkinIndex;
+
+  // 添加默认皮肤卡片
+  var defaultCard = createSkinCard(charId, '默认', 0, currentSkinIndex === 0);
+  skinGrid.appendChild(defaultCard);
+
+  // 添加其他皮肤卡片
+  for (var i = 0; i < skins.length; i++) {
+    var skin = skins[i];
+    var card = createSkinCard(charId, skin.name, i + 1, currentSkinIndex === i + 1);
+    skinGrid.appendChild(card);
+  }
+
+  skinModal.classList.add('show');
+}
+
+// 创建皮肤卡片
+function createSkinCard(charId, skinName, skinIndex, isActive) {
+  var card = document.createElement('div');
+  card.className = 'skin-card' + (isActive ? ' active' : '');
+  card.dataset.charId = charId;
+  card.dataset.skinIndex = skinIndex;
+
+  // 获取预览图片
+  var previewImg;
+  if (skinIndex === 0) {
+    // 默认皮肤
+    previewImg = images[charId + '_idle'];
+  } else {
+    var skins = getSkinsForChar(charId);
+    if (skins[skinIndex - 1] && skins[skinIndex - 1].idle) {
+      // 支持字符串键名
+      var imgKey = skins[skinIndex - 1].idle;
+      if (typeof imgKey === 'string') {
+        previewImg = images[imgKey];
+      } else {
+        previewImg = imgKey; // 兼容旧格式（Image对象）
+      }
+    } else {
+      previewImg = images[charId + '_idle'];
+    }
+  }
+
+  var previewHtml = '';
+  if (previewImg && previewImg.complete && previewImg.naturalWidth > 0) {
+    previewHtml = '<img src="' + previewImg.src + '" alt="' + skinName + '">';
+  } else {
+    previewHtml = '<span style="font-size:24px;">?</span>';
+  }
+
+  card.innerHTML = '<div class="skin-card-preview">' + previewHtml + '</div><div class="skin-card-name">' + skinName + '</div>';
+
+  card.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    // 预览模式：只更新选中状态，不保存
+    skinPreviewIndex = skinIndex;
+    // 更新卡片状态
+    skinGrid.querySelectorAll('.skin-card').forEach(function(c) {
+      c.classList.remove('active');
+    });
+    card.classList.add('active');
+    // 更新修改面板图标（预览）
+    if (currentEditType && currentEditType.id === charId) {
+      var previewImg;
+      if (skinIndex === 0) {
+        previewImg = images[charId + '_idle'];
+      } else {
+        var skins = getSkinsForChar(charId);
+        if (skins[skinIndex - 1] && skins[skinIndex - 1].idle) {
+          previewImg = skins[skinIndex - 1].idle;
+        } else {
+          previewImg = images[charId + '_idle'];
+        }
+      }
+      if (previewImg && previewImg.complete && previewImg.naturalWidth > 0) {
+        modalIcon.innerHTML = '<img src="' + previewImg.src + '" alt="' + currentEditType.name + '">';
+      }
+    }
+  });
+
+  return card;
+}
+
+// 确认皮肤选择
+function confirmSkinSelection() {
+  if (skinPreviewCharId === null || skinPreviewIndex === null) return;
+
+  // 保存皮肤选择
+  setCurrentSkin(skinPreviewCharId, skinPreviewIndex);
+
+  // 更新左侧角色卡片图标
+  updateCharCardIcon(skinPreviewCharId);
+
+  // 关闭面板
+  skinModal.classList.remove('show');
+
+  // 清理临时变量
+  skinPreviewCharId = null;
+  skinPreviewIndex = null;
+  skinOriginalIndex = null;
+}
+
+// 更新所有模式下的角色卡片图标
+function updateCharCardIcon(charId) {
+  var img = getCharSkinImage(charId, 'idle');
+  if (!img || !img.complete || img.naturalWidth <= 0) return;
+
+  // 更新乱战模式角色卡片
+  var sandboxCards = document.querySelectorAll('#left-panel .char-card[data-id="' + charId + '"]');
+  sandboxCards.forEach(function(card) {
+    var cardIcon = card.querySelector('.card-icon');
+    if (cardIcon) {
+      cardIcon.innerHTML = '<img src="' + img.src + '" alt="">';
+    }
+  });
+
+  // 更新阵营模式A角色卡片
+  var factionACards = document.querySelectorAll('#faction-a-chars .faction-char-card[data-id="' + charId + '"]');
+  factionACards.forEach(function(card) {
+    var cardIcon = card.querySelector('.card-icon');
+    if (cardIcon) {
+      cardIcon.innerHTML = '<img src="' + img.src + '" alt="" style="width:28px;height:28px;border-radius:50%;">';
+    }
+  });
+
+  // 更新阵营模式B角色卡片
+  var factionBCards = document.querySelectorAll('#faction-b-chars .faction-char-card[data-id="' + charId + '"]');
+  factionBCards.forEach(function(card) {
+    var cardIcon = card.querySelector('.card-icon');
+    if (cardIcon) {
+      cardIcon.innerHTML = '<img src="' + img.src + '" alt="" style="width:28px;height:28px;border-radius:50%;">';
+    }
+  });
+
+  // 更新经典模式角色卡片
+  var classicCards = document.querySelectorAll('#classic-char-list .char-card[data-id="' + charId + '"]');
+  classicCards.forEach(function(card) {
+    var cardIcon = card.querySelector('.card-icon');
+    if (cardIcon) {
+      cardIcon.innerHTML = '<img src="' + img.src + '" alt="" style="width:28px;height:28px;border-radius:50%;">';
+    }
+  });
+}
+
+// 取消皮肤选择
+function cancelSkinSelection() {
+  // 恢复原始皮肤
+  if (skinPreviewCharId !== null && skinOriginalIndex !== null) {
+    // 更新修改面板图标（恢复原始）
+    if (currentEditType && currentEditType.id === skinPreviewCharId) {
+      var originalImg;
+      if (skinOriginalIndex === 0) {
+        originalImg = images[skinPreviewCharId + '_idle'];
+      } else {
+        var skins = getSkinsForChar(skinPreviewCharId);
+        if (skins[skinOriginalIndex - 1] && skins[skinOriginalIndex - 1].idle) {
+          originalImg = skins[skinOriginalIndex - 1].idle;
+        } else {
+          originalImg = images[skinPreviewCharId + '_idle'];
+        }
+      }
+      if (originalImg && originalImg.complete && originalImg.naturalWidth > 0) {
+        modalIcon.innerHTML = '<img src="' + originalImg.src + '" alt="' + currentEditType.name + '">';
+      }
+    }
+  }
+
+  // 关闭面板
+  skinModal.classList.remove('show');
+
+  // 清理临时变量
+  skinPreviewCharId = null;
+  skinPreviewIndex = null;
+  skinOriginalIndex = null;
+}
+
+
+// ============ 事件处理 ============
+// ============ 鼠标事件 ============
+canvas.addEventListener('click', (e) => {
+  // 只在单人模式下响应
+  if (currentGameMode !== 'single') return;
+  placeCharacter(e.clientX, e.clientY);
+});
+
+var previewPos = null;
+canvas.addEventListener('mousemove', (e) => {
+  if (!selectedType) { previewPos = null; return; }
+  previewPos = getCanvasPos(e.clientX, e.clientY);
+});
+canvas.addEventListener('mouseleave', () => { previewPos = null; });
+
+// ============ 触摸事件 ============
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  var touch = e.changedTouches[0];
+
+  // 金手指模式下赋予角色
+  if (applyCheatToCharacter(touch.clientX, touch.clientY)) return;
+
+  placeCharacter(touch.clientX, touch.clientY);
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  if (!selectedType) { previewPos = null; return; }
+  var touch = e.changedTouches[0];
+  previewPos = getCanvasPos(touch.clientX, touch.clientY);
+}, { passive: false });
+
+canvas.addEventListener('touchend', (e) => {
+  e.preventDefault();
+  previewPos = null;
+}, { passive: false });
+
+// 防止游戏区域上的默认手势（滚动、缩放）
+gameArea.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
+document.addEventListener('gesturestart', (e) => { e.preventDefault(); }, { passive: false });
+
+// ============ 控制按钮 ============
+var btnPause = document.getElementById('btn-pause');
+var btnClear = document.getElementById('btn-clear');
+var btnAuto = document.getElementById('btn-auto');
+
+btnPause.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  paused = !paused;
+  btnPause.textContent = paused ? '恢复' : '暂停';
+  btnPause.classList.toggle('active', paused);
+});
+
+btnClear.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  characters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  updateStats();
+});
+
+// ============ 自动生成设置 ============
+var autoSettingsModal = document.getElementById('auto-settings-modal');
+var autoSettingsClose = document.getElementById('auto-settings-close');
+var autoSeasonFilter = document.getElementById('auto-season-filter');
+var autoSettingsIcon = document.getElementById('btn-auto-settings');
+
+var autoSettings = { count: 5, season: 'all' };
+
+// 设置图标点击事件
+autoSettingsIcon.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  autoSettingsModal.classList.add('show');
+});
+
+// 弹窗关闭
+autoSettingsClose.addEventListener('click', () => {
+  autoSettingsModal.classList.remove('show');
+});
+
+// 点击背景关闭弹窗
+autoSettingsModal.addEventListener('click', (e) => {
+  if (e.target === autoSettingsModal) {
+    autoSettingsModal.classList.remove('show');
+  }
+});
+
+// 赛季下拉框更新
+autoSeasonFilter.addEventListener('change', (e) => {
+  autoSettings.season = e.target.value;
+});
+
+btnAuto.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  // 检查点击的是设置图标，不执行自动生成
+  if (e.target === autoSettingsIcon || e.target.closest('.auto-settings-icon')) return;
+
+  // 根据赛季筛选获取可用角色（排除隐藏赛季）
+  var availableTypes = CHAR_TYPES.filter(t => t.season !== 'hidden');
+  if (autoSettings.season !== 'all') {
+    availableTypes = availableTypes.filter(t => t.season === autoSettings.season);
+  }
+
+  // 如果筛选结果为空，提示用户
+  if (availableTypes.length === 0) {
+    showToast('该赛季暂无角色');
+    return;
+  }
+
+  // 生成指定数量角色
+  for (let i = 0; i < autoSettings.count; i++) {
+    var type = availableTypes[Math.floor(Math.random() * availableTypes.length)];
+    var x = 60 + Math.random() * (cssWidth - 120);
+    var y = 60 + Math.random() * (cssHeight - 120);
+    characters.push(new Character(type, x, y));
+  }
+  updateStats();
+});
+
+// ============ 首页按钮 ============
+var btnHome = document.getElementById('btn-home');
+btnHome.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  // 重置游戏状态
+  resetGame();
+  // 隐藏沙盒模式UI
+  document.getElementById('left-panel').classList.remove('show');
+  document.getElementById('game-area').classList.remove('show');
+  document.getElementById('right-panel').classList.remove('show');
+  document.getElementById('game-container').classList.remove('show');
+  // 返回模式选择首页
+  document.getElementById('mode-select').classList.add('show');
+});
+
+// ============ 隐藏/显示序号功能 ============
+var btnToggleNumber = document.getElementById('btn-toggle-number');
+btnToggleNumber.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  showCharNumber = !showCharNumber;
+  btnToggleNumber.textContent = showCharNumber ? '隐藏序号' : '显示序号';
+});
+
+
+// ============ 金手指功能 ============
+// ============ 金手指功能 ============
+var btnCheat = document.getElementById('btn-cheat');
+var cheatModal = document.getElementById('cheat-modal');
+var cheatCancel = document.getElementById('cheat-cancel');
+var cheatConfirm = document.getElementById('cheat-confirm');
+var cheatHint = document.getElementById('cheat-hint');
+
+var pendingCheat = null; // 待赋予的金手指属性
+var cheatValues = { crit: 0, lifesteal: 0, atkBonus: 0, hpBonus: 0, spdBonus: 0 };
+
+// 金手指面板中点击数值显示小键盘
+var cheatValueElements = document.querySelectorAll('.cheat-value');
+cheatValueElements.forEach(el => {
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    var field = el.dataset.field;
+    var max = parseInt(el.dataset.max);
+    var labelText = el.parentElement.querySelector('label').textContent;
+    showNumpad(field, el.textContent, max, labelText);
+  });
+});
+
+btnCheat.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+
+  // 检查场上是否有角色
+  if (aliveCharacters.length === 0) {
+    showToast('先放置角色再使用金手指吧！');
+    return;
+  }
+
+  cheatModal.classList.add('show');
+  // 重置数值
+  cheatValues.crit = 0;
+  cheatValues.lifesteal = 0;
+  cheatValues.atkBonus = 0;
+  cheatValues.hpBonus = 0;
+  cheatValues.spdBonus = 0;
+  cheatValueElements.forEach(el => el.textContent = '0');
+  cheatHint.classList.remove('show');
+});
+
+// Toast提示函数
+function showToast(msg) {
+  var toast = document.createElement('div');
+  toast.className = 'game-toast';
+  toast.textContent = msg;
+  document.body.appendChild(toast);
+  setTimeout(() => {
+    toast.classList.add('fade-out');
+    setTimeout(() => toast.remove(), 300);
+  }, 500);
+}
+
+cheatCancel.addEventListener('click', (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  cheatModal.classList.remove('show');
+  pendingCheat = null;
+  btnCheat.classList.remove('active');
+});
+
+// 金手指确认处理函数
+function handleCheatConfirm(e) {
+  if (e) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  var crit = Math.max(0, Math.min(100, cheatValues.crit));
+  var lifesteal = Math.max(0, Math.min(100, cheatValues.lifesteal));
+  var atkBonus = Math.max(0, cheatValues.atkBonus);
+  var hpBonus = Math.max(0, cheatValues.hpBonus);
+  var spdBonus = Math.max(0, Math.min(200, cheatValues.spdBonus));
+
+  if (crit === 0 && lifesteal === 0 && atkBonus === 0 && hpBonus === 0 && spdBonus === 0) {
+    pendingCheat = null;
+    btnCheat.classList.remove('active');
+    cheatModal.classList.remove('show');
+    return;
+  }
+
+  pendingCheat = { crit, lifesteal, atkBonus, hpBonus, spdBonus };
+  cheatModal.classList.remove('show');
+  cheatHint.classList.add('show');
+  btnCheat.classList.add('active');
+
+  selectedType = null;
+  document.querySelectorAll('.char-card').forEach(c => c.classList.remove('selected'));
+  updateHint();
+}
+
+cheatConfirm.addEventListener('click', handleCheatConfirm);
+
+// 点击背景关闭
+cheatModal.addEventListener('click', (e) => {
+  if (e.target === cheatModal) {
+    cheatModal.classList.remove('show');
+    pendingCheat = null;
+    btnCheat.classList.remove('active');
+  }
+});
+
+// 赋予金手指函数（PC和手机端通用）
+function applyCheatToCharacter(clientX, clientY) {
+  if (!pendingCheat) return false;
+
+  var pos = getCanvasPos(clientX, clientY);
+
+  for (const c of aliveCharacters) {
+    var d = dist(pos.x, pos.y, c.x, c.y);
+    if (d <= c.radius) {
+      c.cheat = Object.assign({}, pendingCheat);
+      if (pendingCheat.hpBonus > 0) {
+        c.maxHp += pendingCheat.hpBonus;
+        c.hp += pendingCheat.hpBonus;
+      }
+      floatingTexts.push(new FloatingText(c.x, c.y - 70, '✨金手指', '#f1c40f'));
+      pendingCheat = null;
+      cheatModal.classList.remove('show');
+      btnCheat.classList.remove('active');
+      cheatHint.classList.remove('show');
+      return true;
+    }
+  }
+  return false;
+}
+
+// PC端点击赋予金手指
+canvas.addEventListener('click', (e) => {
+  if (applyCheatToCharacter(e.clientX, e.clientY)) return;
+});
+
+// ============ 数字小键盘功能 ============
+var numpadModal = document.getElementById('numpad-modal');
+var numpadDisplay = numpadModal.querySelector('.numpad-value');
+var numpadTitle = numpadModal.querySelector('.numpad-title');
+var numpadKeys = numpadModal.querySelectorAll('.numpad-key');
+
+var numpadCurrentValue = '0';
+var numpadCurrentField = null;
+var numpadMaxValue = 9999;
+var numpadTargetElement = null;
+var numpadFirstInput = true; // 标记是否是第一次输入
+
+function showNumpad(field, currentValue, max, titleText) {
+  numpadCurrentField = field;
+  numpadCurrentValue = currentValue || '0';
+  numpadMaxValue = max;
+  numpadFirstInput = true; // 重置第一次输入标记
+  numpadTitle.textContent = titleText;
+  numpadDisplay.textContent = numpadCurrentValue;
+  numpadModal.classList.add('show');
+}
+
+function closeNumpad() {
+  numpadModal.classList.remove('show');
+  numpadCurrentField = null;
+}
+
+numpadKeys.forEach(key => {
+  var handleKey = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    var keyValue = key.dataset.key;
+
+    if (keyValue === 'clear') {
+      numpadCurrentValue = '0';
+    } else if (keyValue === 'confirm') {
+      // 确认数值
+      var value = parseInt(numpadCurrentValue) || 0;
+      var finalValue = Math.min(value, numpadMaxValue);
+
+      // 检查是技能表单字段、金手指字段、自动设置字段、修改面板字段还是属性设置面板字段
+      if (numpadCurrentField && numpadCurrentField.indexOf('skill:') === 0) {
+        var skillId = numpadCurrentField.substring(6);
+        var skillEl = document.getElementById(skillId);
+        if (skillEl) skillEl.textContent = finalValue;
+        updateSkillBuilderVisual();
+      } else if (numpadCurrentField === 'autoCount') {
+        // 自动设置字段
+        autoSettings.count = finalValue;
+        var targetEl = document.querySelector(`#auto-settings-modal .cheat-value[data-field="autoCount"]`);
+        if (targetEl) targetEl.textContent = finalValue;
+      } else if (cheatValues.hasOwnProperty(numpadCurrentField)) {
+        // 金手指字段
+        cheatValues[numpadCurrentField] = finalValue;
+        var targetEl = document.querySelector('.cheat-value[data-field="' + numpadCurrentField + '"]');
+        if (targetEl) targetEl.textContent = finalValue;
+      } else {
+        // 检查是否是属性设置面板（角色创建）
+        var attrSetModal = document.getElementById('attr-set-modal');
+        if (attrSetModal && attrSetModal.classList.contains('show')) {
+          customAttrs[numpadCurrentField] = finalValue;
+          var targetEl = document.querySelector('#attr-set-modal .attr-edit-value[data-field="' + numpadCurrentField + '"]');
+          if (targetEl) targetEl.textContent = finalValue;
+        } else {
+          // 修改面板字段 (hp, atk, range)
+          var targetEl = document.querySelector('#char-modal .cheat-value[data-field="' + numpadCurrentField + '"]');
+          if (targetEl) targetEl.textContent = finalValue;
+        }
+      }
+      closeNumpad();
+    } else {
+      // 数字键
+      if (numpadFirstInput) {
+        // 第一次输入，直接覆盖当前值
+        numpadCurrentValue = keyValue;
+        numpadFirstInput = false;
+      } else {
+        // 后续输入，追加到当前值
+        var newValue = numpadCurrentValue + keyValue;
+        if (parseInt(newValue) <= numpadMaxValue) {
+          numpadCurrentValue = newValue;
+        }
+      }
+    }
+    numpadDisplay.textContent = numpadCurrentValue;
+  };
+
+  key.addEventListener('click', handleKey);
+});
+
+// 点击小键盘背景关闭
+numpadModal.addEventListener('click', (e) => {
+  if (e.target === numpadModal) {
+    closeNumpad();
+  }
+});
+
+
+// ============ 自制角色系统 ============
+// ============ 自制角色模式 ============
+var customCharacters = [];
+var MAX_CUSTOM_CHARS = 2;
+var CUSTOM_CHAR_MAX_LIMIT = 50;
+var isDarenMode = false; // 达人模式标志
+// v40：分享码入口默认开放；图片上传入口仅达人模式可用，普通用户仍默认走画板制作/二次编辑。
+var ENABLE_CUSTOM_IMAGE_UPLOAD = true;
+function canUseCustomImageUpload() {
+  return ENABLE_CUSTOM_IMAGE_UPLOAD && isDarenMode;
+}
+customCreateStep = 0; // 0:选择模板, 1:选择图片, 2:设置属性
+var customSelectedTemplate = null;
+var customCharName = '';
+var customImages = { idle: null, attack: null, bullet: null };
+// 每个自制角色首次绘画时锁定画板类型：normal=手绘画板，pixel=64×64像素画板。
+// 锁定后，待机/攻击/子弹图片都使用同一种画板，避免普通图和像素图互转导致细节丢失。
+var customDrawBoardMode = null;
+var pendingDrawModeChoice = null;
+var customAttrs = { hp: 1000, atk: 10, range: 100, crit: 0, cooldown: 1000 };
+var customCreateType = null; // template: 模板角色, logic: 自制逻辑测试
+var customSkillBlocks = null;
+var isEditingCustomChar = false; // 是否在编辑现有角色
+var editingCharIndex = -1; // 正在编辑的角色索引
+
+
+function getDefaultCustomLogicTemplate() {
+  return {
+    id: 'custom_logic_base',
+    name: '自制逻辑',
+    color: '#4a90d9',
+    icon: '🧩',
+    hp: 1000,
+    atk: 20,
+    range: 500,
+    speed: MOVE_SPEED,
+    cooldown: 1000,
+    attackType: 'emoji',
+    typeName: '积木逻辑',
+    isRanged: true,
+    critChance: 0,
+    season: 'custom'
+  };
+}
+
+function setCustomCreateType(type) {
+  customCreateType = type;
+  var cards = document.querySelectorAll('.create-type-card');
+  for (var i = 0; i < cards.length; i++) {
+    if (cards[i].getAttribute('data-create-type') === type) cards[i].classList.add('selected');
+    else cards[i].classList.remove('selected');
+  }
+
+  var templateRow = document.getElementById('create-template-row');
+  var nextBtn = document.getElementById('create-char-next');
+  if (type === 'template') {
+    if (templateRow) templateRow.classList.remove('hidden');
+    customSelectedTemplate = null;
+    customSkillBlocks = null;
+    if (nextBtn) nextBtn.disabled = true;
+    renderCreateCharTemplates();
+  } else if (type === 'logic') {
+    if (templateRow) templateRow.classList.add('hidden');
+    customSelectedTemplate = getDefaultCustomLogicTemplate();
+    customAttrs = { hp: 1000, atk: 20, range: 500, crit: 0, cooldown: 1000 };
+    customSkillBlocks = null;
+    resetSkillBlockFormToDefaults();
+    if (nextBtn) nextBtn.disabled = false;
+  }
+}
+
+function bindCreateTypeCards() {
+  var cards = document.querySelectorAll('.create-type-card');
+  for (var i = 0; i < cards.length; i++) {
+    cards[i].addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      setCustomCreateType(this.getAttribute('data-create-type'));
+    });
+  }
+}
+
+function getSafeNumberInput(id, fallback, min, max) {
+  var el = document.getElementById(id);
+  var raw = fallback;
+  if (el) {
+    if (el.tagName && el.tagName.toLowerCase() === 'input') raw = el.value;
+    else raw = el.textContent;
+  }
+  var value = parseFloat(raw);
+  if (isNaN(value)) value = fallback;
+  if (min != null && value < min) value = min;
+  if (max != null && value > max) value = max;
+  return value;
+}
+
+function setSkillNumberValue(id, value) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  if (el.tagName && el.tagName.toLowerCase() === 'input') el.value = value;
+  else el.textContent = value;
+}
+
+function getSkillSelectValue(id, fallback) {
+  var el = document.getElementById(id);
+  return el ? el.value : fallback;
+}
+
+
+var skillBlockReturnTarget = 'image'; // image: 返回图片选择；attr: 返回属性面板
+var customSkillDrafts = [
+  { trigger: null, action: null, params: null }
+];
+var activeSkillDraftIndex = 0;
+var customSkillDraft = customSkillDrafts[0];
+
+function getDefaultSkillParams() {
+  return {
+    interval: 1000,
+    damage: 20,
+    speed: 6,
+    rangedRange: 500,
+    burstCount: 1,
+    burstInterval: 120,
+    piercing: '0',
+    homing: '0',
+    maxActive: 999,
+    onHit: 'none',
+    knockbackDistance: 25,
+    healValue: 50,
+    pullOffset: 36,
+    pullSlowPercent: 99,
+    pullSlowDuration: 0.5,
+    slowPercent: 50,
+    slowDuration: 0.5,
+    poisonTotalMultiplier: 2,
+    poisonDuration: 10,
+    poisonTickInterval: 1,
+    meleeRange: 70,
+    hpBelowPercent: 50,
+    triggerTimes: 1,
+    target: 'nearestEnemy'
+  };
+}
+
+function ensureSkillDrafts() {
+  if (!customSkillDrafts || !customSkillDrafts.length) {
+    customSkillDrafts = [{ trigger: null, action: null, params: getDefaultSkillParams() }];
+  }
+  if (customSkillDrafts.length > 2) customSkillDrafts = customSkillDrafts.slice(0, 2);
+  if (activeSkillDraftIndex < 0 || activeSkillDraftIndex >= customSkillDrafts.length) activeSkillDraftIndex = 0;
+  customSkillDraft = customSkillDrafts[activeSkillDraftIndex];
+  if (!customSkillDraft.params) customSkillDraft.params = getDefaultSkillParams();
+}
+
+function resetCustomSkillDraft() {
+  customSkillDrafts = [{ trigger: null, action: null, params: getDefaultSkillParams() }];
+  activeSkillDraftIndex = 0;
+  customSkillDraft = customSkillDrafts[0];
+}
+
+function getCurrentSkillParamsFromForm() {
+  return {
+    interval: getSafeNumberInput('skill-interval', 1000, 100, 10000),
+    damage: getSafeNumberInput('skill-damage', 20, 1, 9999),
+    speed: getSafeNumberInput('skill-speed', 6, 1, 50),
+    rangedRange: getSafeNumberInput('skill-ranged-range', 500, 20, null),
+    burstCount: getSafeNumberInput('skill-burst-count', 1, 1, 20),
+    burstInterval: getSafeNumberInput('skill-burst-interval', 120, 30, 3000),
+    piercing: getSkillSelectValue('skill-piercing', '0'),
+    homing: getSkillSelectValue('skill-homing', '0'),
+    maxActive: getSafeNumberInput('skill-max-active', 999, 1, 999),
+    onHit: getSkillSelectValue('skill-onhit', 'none'),
+    knockbackDistance: getSafeNumberInput('skill-knockback-distance', 25, 1, 300),
+    healValue: getSafeNumberInput('skill-heal-value', 50, 1, 9999),
+    pullOffset: getSafeNumberInput('skill-pull-offset', 36, 10, 200),
+    pullSlowPercent: getSafeNumberInput('skill-pull-slow-percent', 99, 0, 99),
+    pullSlowDuration: getSafeNumberInput('skill-pull-slow-duration', 0.5, 0, 5),
+    slowPercent: getSafeNumberInput('skill-slow-percent', 50, 1, 99),
+    slowDuration: getSafeNumberInput('skill-slow-duration', 0.5, 0.1, 10),
+    poisonTotalMultiplier: getSafeNumberInput('skill-poison-multiplier', 2, 1, 20),
+    poisonDuration: getSafeNumberInput('skill-poison-duration', 10, 1, 60),
+    poisonTickInterval: getSafeNumberInput('skill-poison-interval', 1, 1, 10),
+    meleeRange: getSafeNumberInput('skill-melee-range', 70, 20, null),
+    hpBelowPercent: getSafeNumberInput('skill-hp-below-percent', 50, 1, 100),
+    triggerTimes: getSafeNumberInput('skill-trigger-times', 1, 1, 20),
+    target: getSkillSelectValue('skill-target', 'nearestEnemy')
+  };
+}
+
+function saveActiveSkillDraftParams() {
+  ensureSkillDrafts();
+  customSkillDraft.params = getCurrentSkillParamsFromForm();
+}
+
+function applySkillParamsToForm(params) {
+  var p = params || getDefaultSkillParams();
+  setSkillNumberValue('skill-interval', p.interval != null ? p.interval : 1000);
+  setSkillNumberValue('skill-damage', p.damage != null ? p.damage : 20);
+  setSkillNumberValue('skill-speed', p.speed != null ? p.speed : 6);
+  setSkillNumberValue('skill-ranged-range', p.rangedRange != null ? p.rangedRange : 500);
+  setSkillNumberValue('skill-burst-count', p.burstCount != null ? p.burstCount : 1);
+  setSkillNumberValue('skill-burst-interval', p.burstInterval != null ? p.burstInterval : 120);
+  setSkillNumberValue('skill-max-active', p.maxActive != null ? p.maxActive : 999);
+  setSkillNumberValue('skill-knockback-distance', p.knockbackDistance != null ? p.knockbackDistance : 25);
+  setSkillNumberValue('skill-heal-value', p.healValue != null ? p.healValue : 50);
+  setSkillNumberValue('skill-pull-offset', p.pullOffset != null ? p.pullOffset : 36);
+  setSkillNumberValue('skill-pull-slow-percent', p.pullSlowPercent != null ? p.pullSlowPercent : 99);
+  setSkillNumberValue('skill-pull-slow-duration', p.pullSlowDuration != null ? p.pullSlowDuration : 0.5);
+  setSkillNumberValue('skill-slow-percent', p.slowPercent != null ? p.slowPercent : 50);
+  setSkillNumberValue('skill-slow-duration', p.slowDuration != null ? p.slowDuration : 0.5);
+  setSkillNumberValue('skill-poison-multiplier', p.poisonTotalMultiplier != null ? p.poisonTotalMultiplier : 2);
+  setSkillNumberValue('skill-poison-duration', p.poisonDuration != null ? p.poisonDuration : 10);
+  setSkillNumberValue('skill-poison-interval', p.poisonTickInterval != null ? p.poisonTickInterval : 1);
+  setSkillNumberValue('skill-hp-below-percent', p.hpBelowPercent != null ? p.hpBelowPercent : 50);
+  setSkillNumberValue('skill-trigger-times', p.triggerTimes != null ? p.triggerTimes : 1);
+  setSkillNumberValue('skill-melee-range', p.meleeRange != null ? p.meleeRange : 70);
+  var piercingEl = document.getElementById('skill-piercing');
+  var homingEl = document.getElementById('skill-homing');
+  var onHitEl = document.getElementById('skill-onhit');
+  var targetEl = document.getElementById('skill-target');
+  if (piercingEl) piercingEl.value = p.piercing === '1' || p.piercing === 1 || p.piercing === true ? '1' : '0';
+  if (homingEl) homingEl.value = p.homing === '1' || p.homing === 1 || p.homing === true ? '1' : '0';
+  if (onHitEl) onHitEl.value = p.onHit || 'none';
+  if (targetEl) targetEl.value = p.target || 'nearestEnemy';
+}
+
+function switchSkillDraft(index) {
+  ensureSkillDrafts();
+  if (index < 0 || index >= customSkillDrafts.length) return;
+  saveActiveSkillDraftParams();
+  activeSkillDraftIndex = index;
+  customSkillDraft = customSkillDrafts[activeSkillDraftIndex];
+  if (!customSkillDraft.params) customSkillDraft.params = getDefaultSkillParams();
+  applySkillParamsToForm(customSkillDraft.params);
+  setSkillBlockMode(customSkillDraft.action === 'melee' ? 'melee' : 'ranged');
+  renderSkillDraftTabs();
+  updateSkillBuilderVisual();
+}
+
+function addSkillDraftTab() {
+  ensureSkillDrafts();
+  if (customSkillDrafts.length >= 2) {
+    showToast('暂时最多只能配置2个积木技能');
+    return;
+  }
+  saveActiveSkillDraftParams();
+  customSkillDrafts.push({ trigger: null, action: null, params: getDefaultSkillParams() });
+  activeSkillDraftIndex = customSkillDrafts.length - 1;
+  customSkillDraft = customSkillDrafts[activeSkillDraftIndex];
+  applySkillParamsToForm(customSkillDraft.params);
+  renderSkillDraftTabs();
+  updateSkillBuilderVisual();
+}
+
+function renderSkillDraftTabs() {
+  var box = document.getElementById('skill-draft-tabs');
+  if (!box) return;
+  ensureSkillDrafts();
+  box.innerHTML = '';
+  for (var i = 0; i < customSkillDrafts.length; i++) {
+    var tab = document.createElement('button');
+    tab.type = 'button';
+    tab.className = 'skill-draft-tab' + (i === activeSkillDraftIndex ? ' selected' : '');
+    tab.setAttribute('data-skill-draft-index', i);
+    tab.textContent = '积木技能' + (i + 1);
+    box.appendChild(tab);
+  }
+  if (customSkillDrafts.length < 2) {
+    var add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'skill-draft-add';
+    add.id = 'skill-draft-add';
+    add.textContent = '+';
+    box.appendChild(add);
+  }
+}
+
+function setSkillBlockMode(mode) {
+  var finalMode = mode === 'melee' ? 'melee' : 'ranged';
+  var cards = document.querySelectorAll('.skill-type-card');
+  for (var i = 0; i < cards.length; i++) {
+    if (cards[i].getAttribute('data-skill-mode') === finalMode) cards[i].classList.add('selected');
+    else cards[i].classList.remove('selected');
+  }
+
+  var rangedEls = document.querySelectorAll('.skill-ranged-only');
+  var meleeEls = document.querySelectorAll('.skill-melee-only');
+  for (var r = 0; r < rangedEls.length; r++) {
+    if (finalMode === 'ranged') rangedEls[r].classList.remove('hidden');
+    else rangedEls[r].classList.add('hidden');
+  }
+  for (var m = 0; m < meleeEls.length; m++) {
+    if (finalMode === 'melee') meleeEls[m].classList.remove('hidden');
+    else meleeEls[m].classList.add('hidden');
+  }
+
+  var note = document.getElementById('skill-block-note');
+  if (note) {
+    if (finalMode === 'melee') {
+      note.textContent = '近战：使用你绘制的攻击图片作为命中特效；没有攻击图时使用默认拳击特效。近战没有“穿透”概念。';
+    } else {
+      note.textContent = '远程：优先使用你绘制的子弹图；如果没绘制子弹图，则显示统一的圆形子弹。最大存在数默认 999，通常不用改；如果想限制同屏子弹数量，可以调小。';
+    }
+  }
+  updateSkillParamTitlesAndFields();
+  updateSkillBuilderVisual();
+}
+
+function getSkillBlockModeFromForm() {
+  ensureSkillDrafts();
+  if (customSkillDraft && customSkillDraft.action === 'melee') return 'melee';
+  if (customSkillDraft && customSkillDraft.action === 'ranged') return 'ranged';
+  return 'ranged';
+}
+
+function getSkillBlockRoleLabel(role) {
+  if (role === 'trigger') return '触发';
+  if (role === 'action') return '动作';
+  return role || '';
+}
+
+function getSkillBuilderLabel(role, value) {
+  if (role === 'trigger') {
+    if (value === 'interval') return '每隔 X 秒';
+    if (value === 'onSpawn') return '当角色创建时';
+    if (value === 'hpBelow') return '生命值低于 X%';
+    return value || '';
+  }
+  if (role === 'action') return value === 'melee' ? '近战攻击' : '发射子弹';
+  return value || '';
+}
+
+function getSkillDraftOrder() {
+  return ['trigger', 'action'];
+}
+
+function getSkillDraftValue(role) {
+  ensureSkillDrafts();
+  if (!customSkillDraft) resetCustomSkillDraft();
+  return customSkillDraft[role] || null;
+}
+
+function setSkillDraftValue(role, value) {
+  ensureSkillDrafts();
+  if (!customSkillDraft) resetCustomSkillDraft();
+  if (role === 'trigger') {
+    if (value === 'interval' || value === 'onSpawn' || value === 'hpBelow') customSkillDraft.trigger = value;
+    else customSkillDraft.trigger = null;
+  }
+  if (role === 'action') customSkillDraft.action = value === 'melee' ? 'melee' : 'ranged';
+
+  if (role === 'action') setSkillBlockMode(customSkillDraft.action === 'melee' ? 'melee' : 'ranged');
+  updateSkillParamTitlesAndFields();
+}
+
+
+function setSkillParamGroupVisible(selector, visible) {
+  var els = document.querySelectorAll(selector);
+  for (var i = 0; i < els.length; i++) {
+    els[i].style.display = visible ? 'block' : 'none';
+  }
+}
+
+function updateSkillParamTitlesAndFields() {
+  var triggerTitle = document.getElementById('skill-trigger-title');
+  var actionTitle = document.getElementById('skill-action-title');
+  var mode = getSkillBlockModeFromForm();
+  var triggerValue = getSkillDraftValue('trigger');
+  var hasTrigger = !!triggerValue;
+  var hasAction = !!getSkillDraftValue('action');
+  var onHitEl = document.getElementById('skill-onhit');
+  var effect = onHitEl ? onHitEl.value : 'none';
+
+  if (triggerTitle) triggerTitle.textContent = '触发';
+  if (actionTitle) actionTitle.textContent = mode === 'melee' ? '近战攻击' : '发射子弹';
+
+  setSkillParamGroupVisible('.skill-trigger-field', hasTrigger);
+  setSkillParamGroupVisible('.skill-trigger-interval-field', hasTrigger && triggerValue === 'interval');
+  setSkillParamGroupVisible('.skill-trigger-hp-field', hasTrigger && triggerValue === 'hpBelow');
+  setSkillParamGroupVisible('.skill-action-field', hasAction);
+
+  var knockbackEls = document.querySelectorAll('.skill-knockback-only');
+  for (var i = 0; i < knockbackEls.length; i++) {
+    if (hasAction && effect === 'knockback') {
+      knockbackEls[i].classList.remove('hidden');
+      knockbackEls[i].style.display = 'block';
+    } else {
+      knockbackEls[i].classList.add('hidden');
+      knockbackEls[i].style.display = 'none';
+    }
+  }
+
+  var healEls = document.querySelectorAll('.skill-heal-only');
+  for (var hi = 0; hi < healEls.length; hi++) {
+    healEls[hi].style.display = hasAction && effect === 'heal' ? 'block' : 'none';
+  }
+  var poisonEls = document.querySelectorAll('.skill-poison-only');
+  for (var pi = 0; pi < poisonEls.length; pi++) {
+    poisonEls[pi].style.display = hasAction && effect === 'poison' ? 'block' : 'none';
+  }
+  var pullEls = document.querySelectorAll('.skill-pull-only');
+  for (var pu = 0; pu < pullEls.length; pu++) {
+    pullEls[pu].style.display = hasAction && effect === 'pullToOwner' ? 'block' : 'none';
+  }
+  var slowEls = document.querySelectorAll('.skill-slow-only');
+  for (var si = 0; si < slowEls.length; si++) {
+    slowEls[si].style.display = hasAction && effect === 'slow' ? 'block' : 'none';
+  }
+}
+
+function updateSkillBuilderVisual() {
+  ensureSkillDrafts();
+  renderSkillDraftTabs();
+  var chain = document.getElementById('skill-script-chain');
+  if (chain) {
+    chain.innerHTML = '';
+    var order = getSkillDraftOrder();
+    var hasAny = false;
+    for (var i = 0; i < order.length; i++) {
+      var role = order[i];
+      var value = getSkillDraftValue(role);
+      if (!value) continue;
+      hasAny = true;
+      if (chain.children.length > 0) {
+        var arrow = document.createElement('div');
+        arrow.className = 'skill-chain-arrow';
+        arrow.textContent = '↓';
+        chain.appendChild(arrow);
+      }
+      var block = document.createElement('div');
+      block.className = 'skill-script-block';
+      block.setAttribute('data-script-role', role);
+      block.innerHTML = '<span class="script-block-label">' + getSkillBlockRoleLabel(role) + '</span><span class="script-block-value">' + getSkillBuilderLabel(role, value) + '</span><button class="script-block-remove" type="button" data-remove-role="' + role + '">×</button>';
+      chain.appendChild(block);
+    }
+    if (!hasAny) {
+      var empty = document.createElement('div');
+      empty.className = 'skill-script-empty';
+      empty.innerHTML = '<div class="empty-title">空逻辑</div><div class="empty-desc">从右侧拖入或点击积木：先放“每隔 X 秒”，再选择动作。索敌和命中效果在右侧设置。</div>';
+      chain.appendChild(empty);
+    }
+  }
+
+  var cards = document.querySelectorAll('.skill-block-card');
+  for (var c = 0; c < cards.length; c++) {
+    var role = cards[c].getAttribute('data-block-role');
+    var value = cards[c].getAttribute('data-block-value');
+    if (getSkillDraftValue(role) === value) cards[c].classList.add('selected');
+    else cards[c].classList.remove('selected');
+  }
+
+  var hasTrigger = !!getSkillDraftValue('trigger');
+  var hasAction = !!getSkillDraftValue('action');
+  var actionFields = document.querySelectorAll('.skill-action-field');
+  for (var a = 0; a < actionFields.length; a++) actionFields[a].style.display = hasAction ? '' : 'none';
+  updateSkillParamTitlesAndFields();
+
+  var mode = getSkillBlockModeFromForm();
+  var rangedEls = document.querySelectorAll('.skill-ranged-only');
+  var meleeEls = document.querySelectorAll('.skill-melee-only');
+  for (var r = 0; r < rangedEls.length; r++) {
+    if (hasAction && mode === 'ranged') rangedEls[r].classList.remove('hidden');
+    else rangedEls[r].classList.add('hidden');
+  }
+  for (var m = 0; m < meleeEls.length; m++) {
+    if (hasAction && mode === 'melee') meleeEls[m].classList.remove('hidden');
+    else meleeEls[m].classList.add('hidden');
+  }
+
+  var note = document.getElementById('skill-block-note');
+  if (note) {
+    if (!hasAction) note.textContent = '先拖入触发积木，再拖入动作。触发参数、索敌机制和命中效果在右侧参数区设置。';
+    else if (mode === 'melee') note.textContent = '近战：使用你绘制的攻击图片作为命中特效；没有攻击图时使用默认拳击特效。近战没有“穿透”概念。';
+    else note.textContent = '远程：优先使用你绘制的子弹图；如果没绘制子弹图，则显示统一圆形子弹。最大存在数默认 999，通常不用改；如果想限制同屏子弹数量，可以调小。';
+  }
+}
+
+function applySkillBuilderCard(role, value) {
+  setSkillDraftValue(role, value);
+  updateSkillBuilderVisual();
+}
+
+function bindSkillBuilderCards() {
+  var cards = document.querySelectorAll('.skill-block-card');
+  for (var i = 0; i < cards.length; i++) {
+    cards[i].addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      applySkillBuilderCard(this.getAttribute('data-block-role'), this.getAttribute('data-block-value'));
+    });
+    cards[i].addEventListener('dragstart', function(e) {
+      if (!e.dataTransfer) return;
+      e.dataTransfer.setData('text/plain', this.getAttribute('data-block-role') + ':' + this.getAttribute('data-block-value'));
+    });
+  }
+
+  var chain = document.getElementById('skill-script-chain');
+  if (chain) {
+    chain.addEventListener('dragover', function(e) {
+      e.preventDefault();
+      chain.classList.add('active-drop');
+    });
+    chain.addEventListener('dragleave', function(e) {
+      chain.classList.remove('active-drop');
+    });
+    chain.addEventListener('drop', function(e) {
+      e.preventDefault();
+      chain.classList.remove('active-drop');
+      if (!e.dataTransfer) return;
+      var raw = e.dataTransfer.getData('text/plain') || '';
+      var parts = raw.split(':');
+      if (parts.length < 2) return;
+      applySkillBuilderCard(parts[0], parts[1]);
+    });
+    chain.addEventListener('click', function(e) {
+      var target = e.target || e.srcElement;
+      if (target && target.getAttribute && target.getAttribute('data-remove-role')) {
+        var role = target.getAttribute('data-remove-role');
+        if (customSkillDraft && customSkillDraft.hasOwnProperty(role)) customSkillDraft[role] = null;
+        updateSkillBuilderVisual();
+      }
+    });
+  }
+
+  var tabs = document.getElementById('skill-draft-tabs');
+  if (tabs) {
+    tabs.addEventListener('click', function(e) {
+      var target = e.target || e.srcElement;
+      if (!target || !target.getAttribute) return;
+      var idx = target.getAttribute('data-skill-draft-index');
+      if (idx != null) {
+        switchSkillDraft(parseInt(idx, 10));
+        return;
+      }
+      if (target.id === 'skill-draft-add' || target.className === 'skill-draft-add') {
+        addSkillDraftTab();
+      }
+    });
+  }
+}
+
+
+function applySkillCategoryFilter(category) {
+  var finalCategory = category || 'all';
+  var tabs = document.querySelectorAll('.skill-category-tab');
+  for (var i = 0; i < tabs.length; i++) {
+    if (tabs[i].getAttribute('data-skill-category') === finalCategory) tabs[i].classList.add('selected');
+    else tabs[i].classList.remove('selected');
+  }
+  var cards = document.querySelectorAll('.skill-block-card');
+  for (var c = 0; c < cards.length; c++) {
+    var cardCategory = cards[c].getAttribute('data-block-category') || cards[c].getAttribute('data-block-role') || 'all';
+    if (finalCategory === 'all' || cardCategory === finalCategory) cards[c].classList.remove('hidden-by-category');
+    else cards[c].classList.add('hidden-by-category');
+  }
+}
+
+function bindSkillCategoryTabs() {
+  var tabs = document.querySelectorAll('.skill-category-tab');
+  for (var i = 0; i < tabs.length; i++) {
+    tabs[i].addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      applySkillCategoryFilter(this.getAttribute('data-skill-category'));
+    });
+  }
+  applySkillCategoryFilter('all');
+}
+
+function getSkillBlockModeFromBlocks(blocks) {
+  if (blocks && blocks.length && blocks[0] && blocks[0].action === 'melee') return 'melee';
+  return 'ranged';
+}
+
+function resetSkillBlockFormToDefaults() {
+  var defaults = getDefaultSkillParams();
+  resetCustomSkillDraft();
+  setSkillNumberValue('skill-hp', 1000);
+  setSkillNumberValue('skill-crit', 0);
+  applySkillParamsToForm(defaults);
+  updateSkillBuilderVisual();
+}
+
+
+function getSkillParamsFromBlock(block, mode) {
+  var params = getDefaultSkillParams();
+  if (!block) return params;
+  params.interval = block.trigger && block.trigger.type === 'interval' ? (block.trigger.interval || 1000) : (block.trigger && block.trigger.cooldown ? block.trigger.cooldown : (customAttrs.cooldown || 1000));
+  params.damage = block.damageFlat != null ? block.damageFlat : (customAttrs.atk || 20);
+  params.speed = block.speed || 6;
+  params.burstCount = block.burstCount || 1;
+  params.burstInterval = block.burstInterval || 120;
+  params.maxActive = block.limit && block.limit.maxActiveProjectiles ? block.limit.maxActiveProjectiles : 999;
+  params.meleeRange = mode === 'melee' ? (block.range || customAttrs.range || 70) : 70;
+  params.rangedRange = mode === 'ranged' ? (block.range || customAttrs.range || 500) : 500;
+  params.target = block.target && block.target.type ? block.target.type : 'nearestEnemy';
+  params.onHit = block.onHit && block.onHit.type ? block.onHit.type : 'none';
+  params.knockbackDistance = block.onHit && block.onHit.distance ? block.onHit.distance : (mode === 'melee' ? 20 : 25);
+  params.healValue = block.onHit && block.onHit.value ? block.onHit.value : 50;
+  params.pullOffset = block.onHit && block.onHit.pullOffset ? block.onHit.pullOffset : 36;
+  params.pullSlowPercent = block.onHit && block.onHit.slowPercent != null ? block.onHit.slowPercent : 99;
+  params.pullSlowDuration = block.onHit && block.onHit.slowDuration != null ? block.onHit.slowDuration : 0.5;
+  params.slowPercent = block.onHit && block.onHit.slowPercent != null ? block.onHit.slowPercent : 50;
+  params.slowDuration = block.onHit && block.onHit.duration != null ? block.onHit.duration : 0.5;
+  params.poisonTotalMultiplier = block.onHit && block.onHit.totalDamageMultiplier ? block.onHit.totalDamageMultiplier : 2;
+  params.poisonDuration = block.onHit && block.onHit.duration ? block.onHit.duration : 10;
+  params.poisonTickInterval = block.onHit && block.onHit.tickInterval ? block.onHit.tickInterval : 1;
+  params.piercing = block.options && block.options.piercing ? '1' : '0';
+  params.homing = block.trackTargetEntity ? '1' : '0';
+  if (block.trigger && block.trigger.type === 'hpBelow') {
+    params.hpBelowPercent = block.trigger.percent != null ? block.trigger.percent : 50;
+    params.triggerTimes = block.trigger.times != null ? block.trigger.times : (block.trigger.once ? 1 : 1);
+    params.interval = block.trigger.cooldown || params.interval;
+  }
+  return params;
+}
+
+function applySkillBlocksToForm(blocks) {
+  resetSkillBlockFormToDefaults();
+  setSkillNumberValue('skill-hp', customAttrs.hp || 1000);
+  setSkillNumberValue('skill-crit', customAttrs.crit || 0);
+
+  customSkillDrafts = [];
+  if (blocks && blocks.length) {
+    var max = Math.min(2, blocks.length);
+    for (var i = 0; i < max; i++) {
+      var block = blocks[i] || {};
+      var mode = block.action === 'melee' ? 'melee' : 'ranged';
+      var trigger = 'interval';
+      if (block.trigger && block.trigger.type === 'hpBelow') trigger = 'hpBelow';
+      else if (block.trigger && (block.trigger.type === 'onSpawn' || (block.trigger.type === 'timer' && (block.trigger.delay || 0) === 0 && block.trigger.once))) trigger = 'onSpawn';
+      else if (block.trigger && block.trigger.type === 'interval') trigger = 'interval';
+      customSkillDrafts.push({
+        trigger: trigger,
+        action: mode,
+        params: getSkillParamsFromBlock(block, mode)
+      });
+    }
+  }
+
+  if (!customSkillDrafts.length) customSkillDrafts = [{ trigger: null, action: null, params: getDefaultSkillParams() }];
+  activeSkillDraftIndex = 0;
+  customSkillDraft = customSkillDrafts[0];
+  applySkillParamsToForm(customSkillDraft.params);
+  setSkillBlockMode(customSkillDraft.action === 'melee' ? 'melee' : 'ranged');
+  renderSkillDraftTabs();
+  updateSkillBuilderVisual();
+}
+
+
+function clonePlainData(data, fallback) {
+  try {
+    return JSON.parse(JSON.stringify(data));
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function isLogicCustomCharacter(charData) {
+  if (!charData) return false;
+  return charData.createType === 'logic' || charData.typeName === '积木逻辑';
+}
+
+function openSkillBlockModal(returnTarget) {
+  var imageModal = document.getElementById('image-select-modal');
+  var attrModal = document.getElementById('attr-set-modal');
+  var skillModal = document.getElementById('skill-block-modal');
+  skillBlockReturnTarget = returnTarget || ((attrModal && attrModal.classList.contains('show')) || isEditingCustomChar || customCreateStep === 2 ? 'attr' : 'image');
+
+  if (imageModal) imageModal.classList.remove('show');
+  if (attrModal) attrModal.classList.remove('show');
+  if (!skillModal) {
+    openAttrSetModal();
+    return;
+  }
+
+  if (customSkillBlocks && customSkillBlocks.length) {
+    applySkillBlocksToForm(customSkillBlocks);
+  } else {
+    applySkillBlocksToForm(null);
+  }
+  var nextBtn = document.getElementById('skill-block-next');
+  if (nextBtn) {
+    if (isEditingCustomChar) nextBtn.textContent = '保存修改';
+    else if (customCreateType === 'logic') nextBtn.textContent = '完成创建';
+    else nextBtn.textContent = '下一步';
+  }
+  skillModal.classList.add('show');
+}
+
+function buildSingleCustomLogicSkillBlock(draft, index) {
+  if (!draft || !draft.trigger || !draft.action) return null;
+  var params = draft.params || getDefaultSkillParams();
+  var mode = draft.action === 'melee' ? 'melee' : 'ranged';
+  var targetType = params.target || 'nearestEnemy';
+  var block;
+
+  if (mode === 'melee') {
+    block = {
+      key: 'custom_logic_melee_' + index,
+      action: 'melee',
+      effectType: 'punch',
+      damageFlat: params.damage,
+      target: { type: targetType }
+    };
+  } else {
+    block = {
+      key: 'custom_logic_shoot_' + index,
+      action: 'shoot',
+      projectileType: 'emoji',
+      emoji: '●',
+      speed: params.speed,
+      range: params.rangedRange || customAttrs.range || 500,
+      burstCount: params.burstCount,
+      burstInterval: params.burstInterval,
+      damageFlat: params.damage,
+      target: { type: targetType },
+      options: {
+        piercing: params.piercing === '1' || params.piercing === 1 || params.piercing === true
+      },
+      trackTargetEntity: params.homing === '1' || params.homing === 1 || params.homing === true,
+      predictFactor: (params.homing === '1' || params.homing === 1 || params.homing === true) ? 0 : 0.6
+    };
+    if (params.maxActive > 0) block.limit = { maxActiveProjectiles: params.maxActive, key: 'custom_logic_projectile_' + index };
+  }
+
+  if (params.onHit === 'knockback') {
+    block.onHit = { type: 'knockback', distance: params.knockbackDistance || (mode === 'melee' ? 20 : 25) };
+  } else if (params.onHit === 'heal') {
+    block.onHit = { type: 'heal', value: params.healValue || 50 };
+  } else if (params.onHit === 'poison') {
+    block.onHit = { type: 'poison', totalDamageMultiplier: params.poisonTotalMultiplier || 2, duration: params.poisonDuration || 10, tickInterval: params.poisonTickInterval || 1 };
+  } else if (params.onHit === 'pullToOwner') {
+    block.onHit = {
+      type: 'pullToOwner',
+      pullOffset: params.pullOffset || 36,
+      effectDuration: 0.25,
+      slowPercent: params.pullSlowPercent != null ? params.pullSlowPercent : 99,
+      slowDuration: params.pullSlowDuration != null ? params.pullSlowDuration : 0.5
+    };
+  } else if (params.onHit === 'slow') {
+    block.onHit = { type: 'slow', slowPercent: params.slowPercent || 50, duration: params.slowDuration || 0.5 };
+  }
+
+  if (draft.trigger === 'onSpawn') {
+    block.trigger = { type: 'onSpawn', once: true };
+  } else if (draft.trigger === 'hpBelow') {
+    var triggerTimes = params.triggerTimes || 1;
+    block.trigger = {
+      type: 'hpBelow',
+      percent: params.hpBelowPercent || 50,
+      times: triggerTimes,
+      once: triggerTimes <= 1,
+      cooldown: params.interval || 1000
+    };
+  } else {
+    block.trigger = { type: 'interval', interval: params.interval || 1000 };
+  }
+
+  return block;
+}
+
+function buildCustomLogicSkillBlocksFromForm() {
+  ensureSkillDrafts();
+  saveActiveSkillDraftParams();
+
+  var hp = getSafeNumberInput('skill-hp', 1000, 1, 99999);
+  var crit = getSafeNumberInput('skill-crit', 0, 0, 100);
+  customAttrs.hp = hp;
+  customAttrs.crit = crit;
+
+  var blocks = [];
+  for (var i = 0; i < customSkillDrafts.length && i < 2; i++) {
+    var draft = customSkillDrafts[i];
+    if (!draft || !draft.trigger || !draft.action) {
+      if (i === 0) {
+        showToast('请先给“积木技能1”拖入触发和动作积木');
+        return null;
+      }
+      continue;
+    }
+    var block = buildSingleCustomLogicSkillBlock(draft, i + 1);
+    if (block) blocks.push(block);
+  }
+
+  if (!blocks.length) {
+    showToast('请至少配置1个完整的积木技能');
+    return null;
+  }
+
+  var first = customSkillDrafts[0] && customSkillDrafts[0].params ? customSkillDrafts[0].params : getDefaultSkillParams();
+  customAttrs.atk = first.damage || 20;
+  customAttrs.cooldown = first.interval || 1000;
+  customAttrs.range = customSkillDrafts[0] && customSkillDrafts[0].action === 'melee' ? (first.meleeRange || 70) : (first.rangedRange || 500);
+
+  customSkillBlocks = blocks;
+  return customSkillBlocks;
+}
+
+
+// 从localStorage加载槽位扩展状态
+function loadSlotExpandStatus() {
+  try {
+    var saved = localStorage.getItem('slotExpanded');
+    if (saved === 'true') {
+      MAX_CUSTOM_CHARS = CUSTOM_CHAR_MAX_LIMIT;
+    }
+    // 加载达人模式状态
+    var darenSaved = localStorage.getItem('darenMode');
+    if (darenSaved === 'true') {
+      isDarenMode = true;
+      MAX_CUSTOM_CHARS = CUSTOM_CHAR_MAX_LIMIT;
+    }
+    // 加载广告解锁槽位数量（每次广告解锁1个槽位）
+    if (MAX_CUSTOM_CHARS < CUSTOM_CHAR_MAX_LIMIT) {
+      var adExpanded = parseInt(localStorage.getItem('slotAdExpanded') || '0', 10);
+      MAX_CUSTOM_CHARS = Math.min(CUSTOM_CHAR_MAX_LIMIT, 2 + adExpanded);
+    }
+  } catch (e) {
+    // 默认2个槽位
+  }
+}
+loadSlotExpandStatus();
+
+// 通过广告解锁槽位（每次解锁1个）
+function expandSlotByAd() {
+  if (MAX_CUSTOM_CHARS >= CUSTOM_CHAR_MAX_LIMIT) {
+    showToast('槽位已扩展到最大（50个）');
+    return false;
+  }
+  // 增加广告解锁计数
+  var adExpanded = parseInt(localStorage.getItem('slotAdExpanded') || '0', 10);
+  adExpanded++;
+  localStorage.setItem('slotAdExpanded', String(adExpanded));
+  MAX_CUSTOM_CHARS = Math.min(CUSTOM_CHAR_MAX_LIMIT, 2 + adExpanded);
+  updateSlotExpandBtn();
+  renderCustomCharGrid();
+  showToast('解锁成功！当前槽位: ' + MAX_CUSTOM_CHARS + '个');
+  return true;
+}
+
+// 槽位扩展弹窗相关
+var slotExpandModal = document.getElementById('slot-expand-modal');
+var slotExpandChoiceModal = document.getElementById('slot-expand-choice-modal');
+var slotExpandBtn = document.getElementById('btn-expand-slot');
+var slotExpandClose = document.getElementById('slot-expand-close');
+var slotExpandCodeInput = document.getElementById('slot-expand-code');
+var slotExpandSubmitBtn = document.getElementById('slot-expand-submit');
+var slotExpandStatus = document.getElementById('slot-expand-status');
+var slotExpandChoiceClose = document.getElementById('slot-expand-choice-close');
+var slotExpandAdBtn = document.getElementById('slot-expand-ad-btn');
+var slotExpandCodeBtn = document.getElementById('slot-expand-code-btn');
+
+// 更新槽位按钮状态
+function updateSlotExpandBtn() {
+  if (MAX_CUSTOM_CHARS >= CUSTOM_CHAR_MAX_LIMIT) {
+    slotExpandBtn.textContent = '已扩展';
+    slotExpandBtn.classList.add('disabled');
+    slotExpandBtn.disabled = true;
+  } else {
+    slotExpandBtn.textContent = '+ 增加槽位';
+    slotExpandBtn.classList.remove('disabled');
+    slotExpandBtn.disabled = false;
+  }
+}
+updateSlotExpandBtn();
+
+// 打开槽位扩展选择弹窗
+slotExpandBtn.addEventListener('click', function(e) {
+  e.preventDefault();
+  if (MAX_CUSTOM_CHARS >= CUSTOM_CHAR_MAX_LIMIT) {
+    showToast('槽位已扩展到最大（50个）');
+    return;
+  }
+  slotExpandChoiceModal.classList.add('show');
+});
+
+// 关闭槽位扩展选择弹窗
+slotExpandChoiceClose.addEventListener('click', function() {
+  slotExpandChoiceModal.classList.remove('show');
+});
+
+// 点击选择弹窗背景关闭
+slotExpandChoiceModal.addEventListener('click', function(e) {
+  if (e.target === slotExpandChoiceModal) {
+    slotExpandChoiceModal.classList.remove('show');
+  }
+});
+
+// 观看激励广告解锁按钮
+slotExpandAdBtn.addEventListener('click', function(e) {
+  e.preventDefault();
+  if (MAX_CUSTOM_CHARS >= CUSTOM_CHAR_MAX_LIMIT) {
+    showToast('槽位已扩展到最大（50个）');
+    slotExpandChoiceModal.classList.remove('show');
+    return;
+  }
+  // 先检查广告SDK是否可用
+  if (!adService.isSDKReady()) {
+    showToast('广告功能暂不可用');
+    return;
+  }
+  // 检查广告是否支持
+  adService.isAdSupported(AD_TYPE.REWARD_VIDEO).then(function(supported) {
+    if (!supported) {
+      showToast('当前环境不支持激励视频');
+      return;
+    }
+    // 关闭选择弹窗，播放广告
+    slotExpandChoiceModal.classList.remove('show');
+    adService.showRewardVideoAd(function(success, status) {
+      if (success) {
+        // 广告观看成功，解锁槽位
+        expandSlotByAd();
+      } else if (status === AD_STATUS.FAILED) {
+        showToast('广告播放失败，请稍后重试');
+      }
+      // status === 1 (关闭) 或 2 (跳过) 不提示
+    });
+  });
+});
+
+// 兑换码解锁按钮
+slotExpandCodeBtn.addEventListener('click', function(e) {
+  e.preventDefault();
+  slotExpandChoiceModal.classList.remove('show');
+  slotExpandModal.classList.add('show');
+  slotExpandCodeInput.value = '';
+  slotExpandStatus.textContent = '';
+});
+
+// 关闭槽位扩展弹窗
+slotExpandClose.addEventListener('click', function() {
+  slotExpandModal.classList.remove('show');
+});
+
+// iOS输入框修复：确保兑换码输入框可以正常获取焦点和输入
+slotExpandCodeInput.addEventListener('touchstart', function(e) {
+  e.stopPropagation();
+  this.focus();
+}, { passive: true });
+
+// 点击弹窗背景关闭
+slotExpandModal.addEventListener('click', function(e) {
+  if (e.target === slotExpandModal) {
+    slotExpandModal.classList.remove('show');
+  }
+});
+
+// 提交兑换码
+slotExpandSubmitBtn.addEventListener('click', function(e) {
+  e.preventDefault();
+  var code = slotExpandCodeInput.value.trim().toLowerCase();
+
+  // 检查兑换码是否已使用
+  var usedCodes = JSON.parse(localStorage.getItem('usedRedeemCodes') || '[]');
+
+  // 验证兑换码
+  if (code === 'polo0422') {
+    // 检查是否已使用
+    if (usedCodes.indexOf('polo0422') !== -1) {
+      slotExpandStatus.textContent = '该兑换码已使用过';
+      slotExpandStatus.style.color = '#e74c3c';
+      return;
+    }
+    // 兑换码有效，增加6个槽位
+    MAX_CUSTOM_CHARS = Math.min(CUSTOM_CHAR_MAX_LIMIT, MAX_CUSTOM_CHARS + 6);
+    localStorage.setItem('slotExpanded', 'true');
+    // 记录兑换码已使用
+    usedCodes.push('polo0422');
+    localStorage.setItem('usedRedeemCodes', JSON.stringify(usedCodes));
+    slotExpandStatus.textContent = '兑换成功！已增加6个槽位';
+    slotExpandStatus.style.color = '#27ae60';
+    updateSlotExpandBtn();
+    renderCustomCharGrid();
+    showToast('槽位已增加到' + MAX_CUSTOM_CHARS + '个！');
+    // 2秒后关闭弹窗
+    setTimeout(function() {
+      slotExpandModal.classList.remove('show');
+    }, 2000);
+  } else if (code === 'daren0424') {
+    // 检查是否已使用
+    if (usedCodes.indexOf('daren0424') !== -1) {
+      slotExpandStatus.textContent = '该兑换码已使用过';
+      slotExpandStatus.style.color = '#e74c3c';
+      return;
+    }
+    // 达人模式兑换码
+    MAX_CUSTOM_CHARS = CUSTOM_CHAR_MAX_LIMIT;
+    isDarenMode = true;
+    localStorage.setItem('darenMode', 'true');
+    // 记录兑换码已使用
+    usedCodes.push('daren0424');
+    localStorage.setItem('usedRedeemCodes', JSON.stringify(usedCodes));
+    slotExpandStatus.textContent = '达人模式激活成功！已解锁50个槽位';
+    slotExpandStatus.style.color = '#27ae60';
+    updateSlotExpandBtn();
+    renderCustomCharGrid();
+    showToast('达人模式已激活！');
+    // 2秒后关闭弹窗
+    setTimeout(function() {
+      slotExpandModal.classList.remove('show');
+    }, 2000);
+  } else if (code === 'polo0503') {
+    var judgeType = typeof findCharTemplateById === 'function' ? findCharTemplateById('judge_prisoner') : null;
+    if (!judgeType) {
+      slotExpandStatus.textContent = '法官角色配置未找到，请更新游戏版本';
+      slotExpandStatus.style.color = '#e74c3c';
+      return;
+    }
+    if (typeof isCharUnlocked === 'function' && isCharUnlocked(judgeType)) {
+      slotExpandStatus.textContent = '法官角色已解锁';
+      slotExpandStatus.style.color = '#27ae60';
+      showToast('法官角色已解锁');
+      return;
+    }
+    if (typeof unlockCharEarly === 'function') unlockCharEarly(judgeType);
+    slotExpandStatus.textContent = '兑换成功！已提前解锁法官';
+    slotExpandStatus.style.color = '#27ae60';
+    showToast('法官已提前解锁！');
+    if (typeof renderSandboxChars === 'function') renderSandboxChars();
+    setTimeout(function() {
+      slotExpandModal.classList.remove('show');
+    }, 1500);
+  } else if (code === 'polo0504') {
+    var singerType = typeof findCharTemplateById === 'function' ? findCharTemplateById('singer_mute') : null;
+    if (!singerType) {
+      slotExpandStatus.textContent = '歌姬角色配置未找到，请更新游戏版本';
+      slotExpandStatus.style.color = '#e74c3c';
+      return;
+    }
+    if (typeof isCharUnlocked === 'function' && isCharUnlocked(singerType)) {
+      slotExpandStatus.textContent = '歌姬角色已解锁';
+      slotExpandStatus.style.color = '#27ae60';
+      showToast('歌姬角色已解锁');
+      return;
+    }
+    if (typeof unlockCharEarly === 'function') unlockCharEarly(singerType);
+    slotExpandStatus.textContent = '兑换成功！已提前解锁歌姬';
+    slotExpandStatus.style.color = '#27ae60';
+    showToast('歌姬已提前解锁！');
+    if (typeof renderSandboxChars === 'function') renderSandboxChars();
+    setTimeout(function() {
+      slotExpandModal.classList.remove('show');
+    }, 1500);
+  } else {
+    slotExpandStatus.textContent = '兑换码无效，请检查或联系作者获取';
+    slotExpandStatus.style.color = '#e74c3c';
+  }
+});
+
+// 从localStorage加载自制角色
+function loadCustomCharacters() {
+  try {
+    var saved = localStorage.getItem('customCharacters');
+    if (saved) {
+      var parsed = JSON.parse(saved);
+      if (parsed && Object.prototype.toString.call(parsed) === '[object Array]') {
+        customCharacters = parsed;
+      } else {
+        customCharacters = [];
+      }
+    } else {
+      customCharacters = [];
+    }
+  } catch (e) {
+    customCharacters = [];
+  }
+}
+
+
+function findCharTemplateById(templateId) {
+  if (!templateId || !CHAR_TYPES) return null;
+  for (var i = 0; i < CHAR_TYPES.length; i++) {
+    if (CHAR_TYPES[i] && CHAR_TYPES[i].id === templateId) return CHAR_TYPES[i];
+  }
+  return null;
+}
+
+function copyTemplateMechanicProps(target, template) {
+  if (!target || !template) return target;
+  var skip = {
+    id: true, name: true, icon: true, color: true, desc: true, season: true,
+    hp: true, atk: true, range: true, cooldown: true, typeName: true,
+    isRanged: true, critChance: true, skillBlocks: true, images: true
+  };
+  for (var k in template) {
+    if (!template.hasOwnProperty(k) || skip[k]) continue;
+    if (typeof template[k] === 'function') continue;
+    target[k] = clonePlainData(template[k], template[k]);
+  }
+  return target;
+}
+
+function applySkillBlockMechanicFallbacks(target) {
+  if (!target || !target.skillBlocks) return target;
+  for (var i = 0; i < target.skillBlocks.length; i++) {
+    var block = target.skillBlocks[i];
+    if (!block) continue;
+    if (block.action === 'captureProjectile') {
+      target.canCaptureProjectiles = true;
+      if (block.capture) {
+        target.captureRadius = block.capture.radius || target.captureRadius || 50;
+        target.maxCapturedBullets = block.capture.maxCount || target.maxCapturedBullets || 10;
+      }
+    }
+    if (block.action === 'collisionDamage') {
+      target.damageOnCollision = true;
+      target.collisionCooldown = block.cooldown != null ? block.cooldown : (target.collisionCooldown || 0.1);
+      target.noAttack = true;
+    }
+  }
+  return target;
+}
+
+// 将自制角色添加到CHAR_TYPES和images系统
+function addCustomCharToSystem(customChar) {
+  // 创建CHAR_TYPES配置对象
+  var charType = {
+    id: customChar.id,
+    name: customChar.name,
+    color: '#4a90d9',
+    icon: customChar.icon || '👤',
+    hp: customChar.hp,
+    atk: customChar.atk,
+    range: customChar.range,
+    speed: customChar.speed || MOVE_SPEED,
+    cooldown: customChar.cooldown,
+    attackType: customChar.attackType,
+    typeName: customChar.typeName || '自制',
+    isRanged: customChar.isRanged,
+    desc: '玩家自制角色',
+    critChance: customChar.critChance || 0,
+    season: 'custom'
+  };
+
+  if (customChar.sourceTemplateId) {
+    copyTemplateMechanicProps(charType, findCharTemplateById(customChar.sourceTemplateId));
+  }
+  copyTemplateMechanicProps(charType, customChar);
+  applySkillBlockMechanicFallbacks(charType);
+
+  // 技能积木配置：当前仍由模板继承，后续拖拽编辑器会直接生成/修改 customChar.skillBlocks。
+  if (customChar.skillBlocks) {
+    try {
+      charType.skillBlocks = JSON.parse(JSON.stringify(customChar.skillBlocks));
+    } catch (e) {
+      charType.skillBlocks = customChar.skillBlocks;
+    }
+  }
+  applySkillBlockMechanicFallbacks(charType);
+
+  // 检查是否已存在同名角色（防止重复添加）
+  var existingIndex = CHAR_TYPES.findIndex(function(t) { return t.id === customChar.id; });
+  if (existingIndex !== -1) {
+    // 已存在，更新配置
+    CHAR_TYPES[existingIndex] = charType;
+  } else {
+    // 不存在，添加到CHAR_TYPES
+    CHAR_TYPES.push(charType);
+  }
+
+  // 加载图片到images对象
+  if (customChar.images && customChar.images.idle) {
+    var idleImg = new Image();
+    idleImg.src = customChar.images.idle;
+    images[customChar.id + '_idle'] = idleImg;
+  }
+  if (customChar.images && customChar.images.attack) {
+    var attackImg = new Image();
+    attackImg.src = customChar.images.attack;
+    images[customChar.id + '_attack'] = attackImg;
+  }
+  if (customChar.images && customChar.images.bullet) {
+    var bulletImg = new Image();
+    bulletImg.src = customChar.images.bullet;
+    images[customChar.id + '_bullet'] = bulletImg;
+    // 同时映射到模板角色的子弹键名，让攻击逻辑能正确获取
+    // 注意：不同角色子弹键名格式不同，有 'bullet_xxx' 和 'xxx_bullet' 两种
+    if (customChar.attackType) {
+      var bulletKey1 = 'bullet_' + customChar.attackType;  // 如 bullet_cowboy
+      var bulletKey2 = customChar.attackType + '_bullet';  // 如 cry_bullet
+      if (!images[bulletKey1]) images[bulletKey1] = bulletImg;
+      if (!images[bulletKey2]) images[bulletKey2] = bulletImg;
+    }
+  }
+
+  // 添加到imageList（如果不存在）
+  if (imageList.indexOf(customChar.id) === -1) {
+    imageList.push(customChar.id);
+  }
+  // 自制角色有idle和attack图片，不添加到idleOnlyList
+  // 这样攻击时会自动切换到attack图片
+}
+
+// 将所有自制角色添加到系统
+function syncCustomCharsToSystem() {
+  loadCustomCharacters();
+  for (var i = 0; i < customCharacters.length; i++) {
+    addCustomCharToSystem(customCharacters[i]);
+  }
+}
+
+// 保存自制角色到localStorage
+function saveCustomCharacters() {
+  try {
+    localStorage.setItem('customCharacters', JSON.stringify(customCharacters));
+    var verifyRaw = localStorage.getItem('customCharacters');
+    var verify = verifyRaw ? JSON.parse(verifyRaw) : [];
+    if (!verify || verify.length !== customCharacters.length) {
+      throw new Error('verify customCharacters failed');
+    }
+    return true;
+  } catch (e) {
+    showToast('保存失败，可能是图片太大或存储空间不足');
+    return false;
+  }
+}
+
+// 进入自制角色模式
+function enterCustomMode() {
+  var customMode = document.getElementById('custom-mode');
+  var modeSelect = document.getElementById('mode-select');
+
+  if (!customMode) {
+    showToast('自制角色界面加载失败');
+    return;
+  }
+
+  try {
+    loadCustomCharacters();
+    renderCustomCharGrid();
+  } catch (e) {
+    customCharacters = [];
+    try { renderCustomCharGrid(); } catch (e2) {}
+  }
+
+  if (modeSelect) {
+    modeSelect.classList.remove('show');
+    modeSelect.style.display = 'none';
+  }
+
+  customMode.classList.add('show');
+  if (typeof forceLandscape === 'function') {
+    forceLandscape();
+  }
+}
+
+// 退出自制角色模式
+function exitCustomMode() {
+  var customMode = document.getElementById('custom-mode');
+  if (customMode) {
+    customMode.classList.remove('show');
+    customMode.classList.remove('forced-landscape');
+  }
+  var modeSelect = document.getElementById('mode-select');
+  if (modeSelect) {
+    modeSelect.style.display = '';
+    modeSelect.classList.add('show');
+  }
+  if (typeof forceLandscape === 'function') {
+    forceLandscape();
+  }
+}
+
+// 渲染自制角色卡片网格
+function renderCustomCharGrid() {
+  var grid = document.getElementById('custom-char-grid');
+  if (!grid) return;
+  if (!customCharacters || Object.prototype.toString.call(customCharacters) !== '[object Array]') {
+    customCharacters = [];
+  }
+  grid.innerHTML = '';
+  
+  // 创建按钮卡片（第一个位置）
+  var createCard = document.createElement('div');
+  createCard.className = 'custom-char-card create-card';
+  if (customCharacters.length >= MAX_CUSTOM_CHARS) {
+    createCard.classList.add('disabled');
+    createCard.innerHTML = '<div class="create-icon" style="opacity:0.3">+</div><div class="create-text" style="opacity:0.3">槽位已满</div>';
+  } else {
+    createCard.innerHTML = '<div class="create-icon">+</div><div class="create-text">创建角色</div>';
+    createCard.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      openCreateCharModal();
+    });
+  }
+  grid.appendChild(createCard);
+  
+  // 已创建的角色卡片（新建角色在前展示）
+  for (var i = 0; i < customCharacters.length; i++) {
+    (function(index) {
+      var char = customCharacters[index];
+      if (!char) return;
+      var card = document.createElement('div');
+      card.className = 'custom-char-card';
+      var avatarHtml = '';
+      var charName = char.name || '自制角色';
+      if (char.images && char.images.idle) {
+        avatarHtml = '<img src="' + char.images.idle + '" alt="' + charName + '">';
+      } else {
+        avatarHtml = char.icon || '👤';
+      }
+      card.innerHTML = '<div class="card-avatar">' + avatarHtml + '</div><div class="card-name">' + charName + '</div>';
+
+      // 点击卡片打开详情弹窗
+      card.addEventListener('click', function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        openCharDetailModal(index);
+      });
+
+      grid.appendChild(card);
+    })(i);
+  }
+  
+  // 空槽位卡片（根据当前槽位上限显示）
+  var emptySlots = MAX_CUSTOM_CHARS - customCharacters.length;
+  for (var j = 0; j < emptySlots; j++) {
+    var emptyCard = document.createElement('div');
+    emptyCard.className = 'custom-char-card empty-slot';
+    emptyCard.innerHTML = '<div class="card-avatar">空</div><div class="card-name">空槽位</div>';
+    grid.appendChild(emptyCard);
+  }
+  
+  // 更新槽位信息
+  var slotInfo = document.getElementById('custom-slot-info');
+  if (slotInfo) {
+    slotInfo.textContent = '当前槽位: ' + customCharacters.length + '/' + MAX_CUSTOM_CHARS;
+  }
+}
+
+// 打开创建角色弹窗
+function openCreateCharModal() {
+  customCreateStep = 0;
+  customSelectedTemplate = null;
+  customCreateType = null;
+  customSkillBlocks = null;
+  customCharName = '';
+  customImages = { idle: null, attack: null, bullet: null };
+  customDrawBoardMode = null;
+  pendingDrawModeChoice = null;
+  customAttrs = { hp: 1000, atk: 10, range: 100, crit: 0, cooldown: 1000 };
+  resetSkillBlockFormToDefaults();
+  
+  var modal = document.getElementById('create-char-modal');
+  var titleEl = document.getElementById('create-char-title');
+  var nameInput = document.getElementById('create-char-name');
+  var nextBtn = document.getElementById('create-char-next');
+  
+  titleEl.textContent = '创建角色';
+  nameInput.value = '';
+  nextBtn.textContent = '下一步';
+  nextBtn.disabled = true;
+  
+  var templateRow = document.getElementById('create-template-row');
+  if (templateRow) templateRow.classList.add('hidden');
+  var typeCards = document.querySelectorAll('.create-type-card');
+  for (var tc = 0; tc < typeCards.length; tc++) typeCards[tc].classList.remove('selected');
+  renderCreateCharTemplates();
+  modal.classList.add('show');
+}
+
+// 渲染S1模板角色列表
+function renderCreateCharTemplates() {
+  var grid = document.getElementById('create-char-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+
+  // 只显示S1赛季角色
+  var s1Chars = CHAR_TYPES.filter(function(t) { return t.season === 'S1'; });
+
+  for (var i = 0; i < s1Chars.length; i++) {
+    var type = s1Chars[i];
+    var item = document.createElement('div');
+    item.className = 'create-char-item';
+
+    // 自制角色模板使用默认图片，不使用皮肤系统
+    var iconHtml = type.icon;
+    var hasImage = imageList.indexOf(type.id) !== -1;
+    if (hasImage) {
+      var img = images[type.id + '_idle'];
+      if (img && img.complete && img.naturalWidth > 0) {
+        iconHtml = '<img src="' + img.src + '" alt="' + type.name + '">';
+      }
+    }
+
+    item.innerHTML = '<div class="item-icon">' + iconHtml + '</div><div class="item-name">' + type.name + '</div>';
+    
+    // 使用闭包保存type引用
+    (function(charType, currentItem) {
+      currentItem.addEventListener('click', function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        // 移除其他选中状态
+        var allItems = document.querySelectorAll('.create-char-item');
+        for (var j = 0; j < allItems.length; j++) {
+          allItems[j].classList.remove('selected');
+        }
+        currentItem.classList.add('selected');
+        customSelectedTemplate = charType;
+        document.getElementById('create-char-next').disabled = false;
+      });
+    })(type, item);
+    
+    grid.appendChild(item);
+  }
+}
+
+// 创建角色下一步按钮
+document.getElementById('create-char-next').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  
+  if (customCreateStep === 0) {
+    // 验证创建方式、模板和名称
+    var nameInput = document.getElementById('create-char-name');
+    customCharName = nameInput.value.trim();
+    if (!customCreateType) {
+      showToast('请选择创建方式');
+      return;
+    }
+    if (customCreateType === 'template' && !customSelectedTemplate) {
+      showToast('请选择模板角色');
+      return;
+    }
+    if (customCreateType === 'logic' && !customSelectedTemplate) {
+      customSelectedTemplate = getDefaultCustomLogicTemplate();
+    }
+    if (!customCharName) {
+      showToast('请输入角色名称');
+      return;
+    }
+    // 敏感词校验。v21 修复：如果敏感词脚本未加载，也不要让“下一步”直接失效。
+    if (typeof checkSensitiveWord === 'function') {
+      var sensitiveCheck = checkSensitiveWord(customCharName);
+      if (!sensitiveCheck.valid) {
+        showToast('角色名称包含敏感词，请修改');
+        return;
+      }
+    }
+    // 进入图片选择步骤
+    customCreateStep = 1;
+    openImageSelectModal();
+  } else if (customCreateStep === 1) {
+    // 进入属性设置步骤
+    customCreateStep = 2;
+    openAttrSetModal();
+  } else if (customCreateStep === 2) {
+    // 完成创建
+    finishCreateChar();
+  }
+});
+
+// 关闭创建角色弹窗
+document.getElementById('create-char-close').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('create-char-modal').classList.remove('show');
+});
+
+// iOS输入框修复：确保输入框可以正常获取焦点和输入
+document.getElementById('create-char-name').addEventListener('touchstart', function(e) {
+  e.stopPropagation();
+  this.focus();
+}, { passive: true });
+
+// ============ 绘画相关变量 ============
+var drawCanvas, drawCtx;
+var drawCurrentKey = 'idle';
+var drawColor = '#000000';
+var drawSize = 8;
+var drawTool = 'pen';
+var drawHistory = [];
+var drawMaxHistory = 20;
+var isDrawing = false;
+var drawLastX = null;
+var drawLastY = null;
+var drawReturnMode = 'imageSelect'; // imageSelect/detail
+var drawEditingCharIndex = -1;
+
+// v1.9 画板增强：普通/像素模式 + 双指缩放视图。
+var drawMode = 'normal'; // normal/pixel
+var PIXEL_CANVAS_SIZE = 64;
+// 像素画板编辑预览使用 64 的整数倍，避免 64→400 这种非整数缩放导致格子宽窄不一、边缘坑洼。
+var PIXEL_DISPLAY_SIZE = 384;
+var NORMAL_DRAW_SIZE = 400;
+var pixelCanvas = null;
+var pixelCtx = null;
+var drawViewScale = 1;
+var drawViewOffsetX = 0;
+var drawViewOffsetY = 0;
+var drawPinchActive = false;
+var drawPinchStartDistance = 0;
+var drawPinchStartScale = 1;
+var drawPinchStartCenter = null;
+var drawPinchStartOffsetX = 0;
+var drawPinchStartOffsetY = 0;
+
+var DRAW_COLORS = [
+  // 基础色
+  '#000000', '#ffffff',
+  // 红色系
+  '#e74c3c', '#c0392b', '#ff6b6b', '#ee5a24',
+  // 橙色系
+  '#f39c12', '#e67e22', '#ff9f43', '#fc5c65',
+  // 黄色系
+  '#f1c40f', '#f7d794', '#ffeaa7', '#fdcb6e',
+  // 绿色系
+  '#27ae60', '#2ecc71', '#00b894', '#55efc4',
+  // 蓝色系
+  '#3498db', '#2980b9', '#0984e3', '#74b9ff',
+  // 紫色系
+  '#9b59b6', '#8e44ad', '#a55eea', '#d63031',
+  // 灰色系
+  '#34495e', '#7f8c8d', '#b2bec3', '#636e72'
+];
+
+
+function getDrawBoardModeLabel(mode) {
+  return mode === 'pixel' ? '像素画板' : '手绘画板';
+}
+
+function normalizeDrawBoardMode(mode) {
+  return mode === 'pixel' ? 'pixel' : 'normal';
+}
+
+function getLockedDrawBoardMode(returnMode, charIndex) {
+  if (returnMode === 'detail' && typeof charIndex === 'number' && charIndex >= 0) {
+    var charData = customCharacters[charIndex];
+    if (charData) {
+      if (!charData.drawBoardMode) {
+        // 老版本角色没有记录画板类型，默认按手绘画板处理，避免误把已有图压成像素图。
+        charData.drawBoardMode = 'normal';
+      }
+      return normalizeDrawBoardMode(charData.drawBoardMode);
+    }
+  }
+  return normalizeDrawBoardMode(customDrawBoardMode || 'normal');
+}
+
+function openDrawBoardModeChoice(nextAction) {
+  pendingDrawModeChoice = nextAction || null;
+  var modal = document.getElementById('draw-mode-choice-modal');
+  if (modal) modal.classList.add('show');
+}
+
+function confirmDrawBoardModeChoice(mode) {
+  customDrawBoardMode = normalizeDrawBoardMode(mode);
+  var modal = document.getElementById('draw-mode-choice-modal');
+  if (modal) modal.classList.remove('show');
+  var action = pendingDrawModeChoice;
+  pendingDrawModeChoice = null;
+  if (typeof action === 'function') action();
+}
+
+function ensurePixelCanvas() {
+  if (!pixelCanvas) {
+    pixelCanvas = document.createElement('canvas');
+    pixelCanvas.width = PIXEL_CANVAS_SIZE;
+    pixelCanvas.height = PIXEL_CANVAS_SIZE;
+    pixelCtx = pixelCanvas.getContext('2d');
+  }
+}
+
+function resetDrawView() {
+  drawViewScale = 1;
+  drawViewOffsetX = 0;
+  drawViewOffsetY = 0;
+  drawPinchActive = false;
+  applyDrawViewTransform();
+}
+
+function applyDrawViewTransform() {
+  if (!drawCanvas) return;
+  drawCanvas.style.transformOrigin = 'center center';
+  drawCanvas.style.transform = 'translate(' + drawViewOffsetX + 'px,' + drawViewOffsetY + 'px) scale(' + drawViewScale + ')';
+}
+
+function getTouchDistance(t1, t2) {
+  var dx = t2.clientX - t1.clientX;
+  var dy = t2.clientY - t1.clientY;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function getTouchCenter(t1, t2) {
+  return { x: (t1.clientX + t2.clientX) / 2, y: (t1.clientY + t2.clientY) / 2 };
+}
+
+function clampDrawView() {
+  if (drawViewScale < 1) drawViewScale = 1;
+  if (drawViewScale > 6) drawViewScale = 6;
+  var maxOffset = 260 * drawViewScale;
+  if (drawViewOffsetX > maxOffset) drawViewOffsetX = maxOffset;
+  if (drawViewOffsetX < -maxOffset) drawViewOffsetX = -maxOffset;
+  if (drawViewOffsetY > maxOffset) drawViewOffsetY = maxOffset;
+  if (drawViewOffsetY < -maxOffset) drawViewOffsetY = -maxOffset;
+}
+
+
+function getDrawSurfaceSize() {
+  return drawMode === 'pixel' ? PIXEL_DISPLAY_SIZE : NORMAL_DRAW_SIZE;
+}
+
+function setupDrawCanvasForMode() {
+  if (!drawCanvas) return;
+  var size = getDrawSurfaceSize();
+  if (drawCanvas.width !== size) drawCanvas.width = size;
+  if (drawCanvas.height !== size) drawCanvas.height = size;
+  drawCtx = drawCanvas.getContext('2d');
+  if (drawMode === 'pixel') {
+    drawCtx.imageSmoothingEnabled = false;
+    drawCanvas.style.imageRendering = 'pixelated';
+  } else {
+    drawCanvas.style.imageRendering = '';
+  }
+}
+
+function updateDrawModeButtons() {
+  var modeBtn = document.getElementById('draw-mode-toggle');
+  var sizeInput = document.getElementById('draw-size');
+  var sizeValue = document.getElementById('draw-size-value');
+  if (modeBtn) {
+    modeBtn.textContent = getDrawBoardModeLabel(drawMode);
+    modeBtn.disabled = true;
+    modeBtn.classList.add('locked');
+    modeBtn.title = '画板类型已在角色首次绘画时锁定';
+  }
+  if (sizeInput) {
+    if (drawMode === 'pixel') {
+      sizeInput.min = 1;
+      sizeInput.max = 8;
+      sizeInput.step = 1;
+      if (drawSize > 8) drawSize = 1;
+      if (drawSize < 1) drawSize = 1;
+    } else {
+      sizeInput.min = 2;
+      sizeInput.max = 30;
+      sizeInput.step = 1;
+      if (drawSize < 2) drawSize = 8;
+    }
+    sizeInput.value = drawSize;
+  }
+  if (sizeValue) sizeValue.textContent = drawSize;
+}
+
+function setDrawMode(nextMode, silent) {
+  // v1.10：画板模式由角色首次绘画时决定，后续不允许在绘画中切换。
+  if (!silent && typeof showToast === 'function') {
+    showToast('该角色已锁定为' + getDrawBoardModeLabel(drawMode));
+  }
+  updateDrawModeButtons();
+}
+
+function drawPixelTransparentChecker() {
+  if (!drawCtx) return;
+  var surfaceSize = getDrawSurfaceSize();
+  var cell = surfaceSize / PIXEL_CANVAS_SIZE;
+  drawCtx.save();
+  drawCtx.clearRect(0, 0, surfaceSize, surfaceSize);
+  drawCtx.fillStyle = '#ffffff';
+  drawCtx.fillRect(0, 0, surfaceSize, surfaceSize);
+  drawCtx.fillStyle = '#e0e0e0';
+  for (var y = 0; y < PIXEL_CANVAS_SIZE; y++) {
+    for (var x = 0; x < PIXEL_CANVAS_SIZE; x++) {
+      if ((x + y) % 2 === 0) {
+        drawCtx.fillRect(x * cell, y * cell, cell, cell);
+      }
+    }
+  }
+  drawCtx.restore();
+}
+
+function renderPixelCanvas() {
+  if (!drawCanvas || !drawCtx) return;
+  ensurePixelCanvas();
+  setupDrawCanvasForMode();
+  var surfaceSize = getDrawSurfaceSize();
+  drawPixelTransparentChecker();
+  drawCtx.save();
+  drawCtx.imageSmoothingEnabled = false;
+  drawCtx.drawImage(pixelCanvas, 0, 0, surfaceSize, surfaceSize);
+  drawCtx.restore();
+}
+
+function getCanvasPointFromEvent(e) {
+  var rect = drawCanvas.getBoundingClientRect();
+  var point = e.touches ? e.touches[0] : e;
+  var surfaceSize = getDrawSurfaceSize();
+  var x = (point.clientX - rect.left) * (surfaceSize / rect.width);
+  var y = (point.clientY - rect.top) * (surfaceSize / rect.height);
+  if (x < 0) x = 0;
+  if (x > surfaceSize - 0.001) x = surfaceSize - 0.001;
+  if (y < 0) y = 0;
+  if (y > surfaceSize - 0.001) y = surfaceSize - 0.001;
+  return { x: x, y: y };
+}
+
+function getPixelPointFromEvent(e) {
+  var p = getCanvasPointFromEvent(e);
+  var surfaceSize = getDrawSurfaceSize();
+  return {
+    x: Math.max(0, Math.min(PIXEL_CANVAS_SIZE - 1, Math.floor(p.x / surfaceSize * PIXEL_CANVAS_SIZE))),
+    y: Math.max(0, Math.min(PIXEL_CANVAS_SIZE - 1, Math.floor(p.y / surfaceSize * PIXEL_CANVAS_SIZE)))
+  };
+}
+
+function saveDrawHistory() {
+  if (drawHistory.length >= drawMaxHistory) drawHistory.shift();
+  if (drawMode === 'pixel') {
+    ensurePixelCanvas();
+    drawHistory.push({ mode: 'pixel', data: pixelCanvas.toDataURL('image/png') });
+  } else {
+    drawHistory.push({ mode: 'normal', data: drawCanvas.toDataURL() });
+  }
+}
+
+function makeExportCanvasForDraw() {
+  if (drawMode === 'pixel') {
+    ensurePixelCanvas();
+    // v1.11：像素画板直接保存 64×64 原图，不再放大到 400×400，避免二次缩放变糊。
+    return pixelCanvas;
+  }
+  return drawCanvas;
+}
+
+function drawPixelAt(px, py) {
+  ensurePixelCanvas();
+  var brush = Math.max(1, Math.min(8, drawSize || 1));
+  var half = Math.floor(brush / 2);
+  var startX = px - half;
+  var startY = py - half;
+  if (drawTool === 'eraser') {
+    pixelCtx.clearRect(startX, startY, brush, brush);
+  } else {
+    pixelCtx.globalCompositeOperation = 'source-over';
+    pixelCtx.fillStyle = drawColor;
+    pixelCtx.fillRect(startX, startY, brush, brush);
+  }
+  renderPixelCanvas();
+}
+
+function handlePixelDrawEvent(e) {
+  var p = getPixelPointFromEvent(e);
+  if (drawLastX === null || drawLastY === null) {
+    drawPixelAt(p.x, p.y);
+  } else {
+    var x0 = drawLastX, y0 = drawLastY;
+    var x1 = p.x, y1 = p.y;
+    var dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+    var sx = x0 < x1 ? 1 : -1;
+    var sy = y0 < y1 ? 1 : -1;
+    var err = dx - dy;
+    ensurePixelCanvas();
+    while (true) {
+      var brush = Math.max(1, Math.min(8, drawSize || 1));
+      var half = Math.floor(brush / 2);
+      if (drawTool === 'eraser') pixelCtx.clearRect(x0 - half, y0 - half, brush, brush);
+      else {
+        pixelCtx.globalCompositeOperation = 'source-over';
+        pixelCtx.fillStyle = drawColor;
+        pixelCtx.fillRect(x0 - half, y0 - half, brush, brush);
+      }
+      if (x0 === x1 && y0 === y1) break;
+      var e2 = 2 * err;
+      if (e2 > -dy) { err -= dy; x0 += sx; }
+      if (e2 < dx) { err += dx; y0 += sy; }
+    }
+    renderPixelCanvas();
+  }
+  drawLastX = p.x;
+  drawLastY = p.y;
+}
+
+function pixelFloodFill(startX, startY, fillColor) {
+  ensurePixelCanvas();
+  var imageData = pixelCtx.getImageData(0, 0, PIXEL_CANVAS_SIZE, PIXEL_CANVAS_SIZE);
+  var data = imageData.data;
+  var idx = (startY * PIXEL_CANVAS_SIZE + startX) * 4;
+  var sr = data[idx], sg = data[idx + 1], sb = data[idx + 2], sa = data[idx + 3];
+  var fr = 0, fg = 0, fb = 0, fa = 0;
+  if (fillColor !== 'transparent') {
+    var hex = fillColor.replace('#', '');
+    fr = parseInt(hex.substring(0, 2), 16);
+    fg = parseInt(hex.substring(2, 4), 16);
+    fb = parseInt(hex.substring(4, 6), 16);
+    fa = 255;
+  }
+  if (sr === fr && sg === fg && sb === fb && sa === fa) return;
+  var stack = [[startX, startY]];
+  var visited = {};
+  while (stack.length) {
+    var point = stack.pop();
+    var x = point[0], y = point[1];
+    if (x < 0 || x >= PIXEL_CANVAS_SIZE || y < 0 || y >= PIXEL_CANVAS_SIZE) continue;
+    var key = x + ',' + y;
+    if (visited[key]) continue;
+    visited[key] = true;
+    var pidx = (y * PIXEL_CANVAS_SIZE + x) * 4;
+    if (data[pidx] !== sr || data[pidx + 1] !== sg || data[pidx + 2] !== sb || data[pidx + 3] !== sa) continue;
+    data[pidx] = fr; data[pidx + 1] = fg; data[pidx + 2] = fb; data[pidx + 3] = fa;
+    stack.push([x + 1, y]); stack.push([x - 1, y]); stack.push([x, y + 1]); stack.push([x, y - 1]);
+  }
+  pixelCtx.putImageData(imageData, 0, 0);
+  renderPixelCanvas();
+}
+
+// 打开绘画弹窗
+function openDrawModal(key, sourceImage, returnMode, charIndex) {
+  drawCurrentKey = key;
+  drawReturnMode = returnMode || 'imageSelect';
+  drawEditingCharIndex = typeof charIndex === 'number' ? charIndex : -1;
+  drawCanvas = document.getElementById('draw-canvas');
+  drawCtx = drawCanvas.getContext('2d');
+  ensurePixelCanvas();
+  drawMode = getLockedDrawBoardMode(drawReturnMode, drawEditingCharIndex);
+  setupDrawCanvasForMode();
+  drawSize = drawMode === 'pixel' ? 1 : 8;
+  pixelCtx.clearRect(0, 0, PIXEL_CANVAS_SIZE, PIXEL_CANVAS_SIZE);
+  resetDrawView();
+  updateDrawModeButtons();
+
+  var labels = { idle: '待机图片', attack: '攻击图片', bullet: '子弹/特效' };
+  var typeLabelEl = document.getElementById('draw-type-label');
+  if (typeLabelEl) typeLabelEl.textContent = labels[key] + '｜' + getDrawBoardModeLabel(drawMode);
+
+  // 清空画布（透明背景）
+  drawCtx.clearRect(0, 0, getDrawSurfaceSize(), getDrawSurfaceSize());
+  if (drawMode === 'pixel') renderPixelCanvas();
+  drawHistory = [];
+  drawLastX = null;
+  drawLastY = null;
+
+  // 如果已有图片，加载到对应画板上（编辑模式）
+  var existingImageSrc = sourceImage || customImages[key];
+  if (existingImageSrc) {
+    var existingImg = new Image();
+    existingImg.onload = function() {
+      if (drawMode === 'pixel') {
+        pixelCtx.clearRect(0, 0, PIXEL_CANVAS_SIZE, PIXEL_CANVAS_SIZE);
+        pixelCtx.imageSmoothingEnabled = false;
+        pixelCtx.drawImage(existingImg, 0, 0, PIXEL_CANVAS_SIZE, PIXEL_CANVAS_SIZE);
+        renderPixelCanvas();
+      } else {
+        drawCtx.clearRect(0, 0, 400, 400);
+        drawCtx.drawImage(existingImg, 0, 0, 400, 400);
+      }
+      // 保存初始状态到历史记录
+      saveDrawHistory();
+    };
+    existingImg.src = existingImageSrc;
+  } else {
+    saveDrawHistory();
+  }
+
+  renderDrawColors();
+
+  if (drawReturnMode === 'imageSelect') {
+    document.getElementById('image-select-modal').classList.remove('show');
+  }
+  document.getElementById('draw-modal').classList.add('show');
+}
+
+// 渲染调色板
+function renderDrawColors() {
+  var container = document.getElementById('draw-colors');
+  container.innerHTML = '';
+  for (var i = 0; i < DRAW_COLORS.length; i++) {
+    var color = DRAW_COLORS[i];
+    var btn = document.createElement('div');
+    btn.className = 'draw-color-btn' + (color === drawColor ? ' active' : '');
+    btn.style.backgroundColor = color;
+    btn.onclick = function(c, b) {
+      return function() {
+        drawColor = c;
+        var allBtns = document.querySelectorAll('.draw-color-btn');
+        for (var j = 0; j < allBtns.length; j++) {
+          allBtns[j].classList.remove('active');
+        }
+        b.classList.add('active');
+        drawTool = 'pen';
+        document.getElementById('draw-pen').classList.add('active');
+        document.getElementById('draw-eraser').classList.remove('active');
+        document.getElementById('draw-fill').classList.remove('active');
+      };
+    }(color, btn);
+    container.appendChild(btn);
+  }
+}
+
+// 撤销
+function undoDraw() {
+  if (drawHistory.length > 0) {
+    var lastState = drawHistory.pop();
+    var img = new Image();
+    img.onload = function() {
+      if (lastState && lastState.mode === 'pixel') {
+        ensurePixelCanvas();
+        drawMode = 'pixel';
+        setupDrawCanvasForMode();
+        pixelCtx.clearRect(0, 0, PIXEL_CANVAS_SIZE, PIXEL_CANVAS_SIZE);
+        pixelCtx.drawImage(img, 0, 0, PIXEL_CANVAS_SIZE, PIXEL_CANVAS_SIZE);
+        renderPixelCanvas();
+        updateDrawModeButtons();
+      } else {
+        drawMode = 'normal';
+        setupDrawCanvasForMode();
+        drawCtx.clearRect(0, 0, 400, 400);
+        drawCtx.drawImage(img, 0, 0, 400, 400);
+        updateDrawModeButtons();
+      }
+    };
+    img.src = lastState && lastState.data ? lastState.data : lastState;
+  }
+}
+
+// 清空画布
+function clearDrawCanvas() {
+  saveDrawHistory();
+  if (drawMode === 'pixel') {
+    ensurePixelCanvas();
+    pixelCtx.clearRect(0, 0, PIXEL_CANVAS_SIZE, PIXEL_CANVAS_SIZE);
+    renderPixelCanvas();
+  } else {
+    drawCtx.clearRect(0, 0, 400, 400);
+  }
+}
+
+// 油漆桶填充（洪水填充算法，安卓8兼容，带边缘平滑）
+function floodFill(startX, startY, fillColor) {
+  startX = Math.floor(startX);
+  startY = Math.floor(startY);
+
+  // 获取画布像素数据
+  var imageData = drawCtx.getImageData(0, 0, 400, 400);
+  var data = imageData.data;
+
+  // 获取起始点颜色
+  var startIdx = (startY * 400 + startX) * 4;
+  var startR = data[startIdx];
+  var startG = data[startIdx + 1];
+  var startB = data[startIdx + 2];
+  var startA = data[startIdx + 3];
+
+  // 解析填充颜色
+  var fillR, fillG, fillB, fillA;
+  if (fillColor === 'transparent') {
+    fillR = 0; fillG = 0; fillB = 0; fillA = 0;
+  } else {
+    var hex = fillColor.replace('#', '');
+    fillR = parseInt(hex.substring(0, 2), 16);
+    fillG = parseInt(hex.substring(2, 4), 16);
+    fillB = parseInt(hex.substring(4, 6), 16);
+    fillA = 255;
+  }
+
+  // 如果颜色相同，不需要填充
+  if (startR === fillR && startG === fillG && startB === fillB && startA === fillA) {
+    return;
+  }
+
+  // 判断是否是填充透明区域（背景）
+  var isFillingBackground = startA < 128;
+
+  // 使用栈实现非递归填充
+  var stack = [];
+  stack.push([startX, startY]);
+  var visited = {};
+  var filledPixels = []; // 记录填充的像素位置
+
+  // 主填充循环 - 更大容差处理抗锯齿边缘
+  while (stack.length > 0) {
+    var point = stack.pop();
+    var px = point[0];
+    var py = point[1];
+
+    if (px < 0 || px >= 400 || py < 0 || py >= 400) continue;
+
+    var key = px + ',' + py;
+    if (visited[key]) continue;
+    visited[key] = true;
+
+    var idx = (py * 400 + px) * 4;
+    var r = data[idx];
+    var g = data[idx + 1];
+    var b = data[idx + 2];
+    var a = data[idx + 3];
+
+    // 检查颜色匹配 - 使用更大的容差处理边缘
+    var tolerance = isFillingBackground ? 60 : 30;
+    var alphaTolerance = isFillingBackground ? 128 : 50;
+
+    if (Math.abs(r - startR) > tolerance ||
+        Math.abs(g - startG) > tolerance ||
+        Math.abs(b - startB) > tolerance ||
+        Math.abs(a - startA) > alphaTolerance) {
+      continue;
+    }
+
+    // 填充像素
+    data[idx] = fillR;
+    data[idx + 1] = fillG;
+    data[idx + 2] = fillB;
+    data[idx + 3] = fillA;
+    filledPixels.push([px, py]);
+
+    // 添加相邻像素
+    stack.push([px + 1, py]);
+    stack.push([px - 1, py]);
+    stack.push([px, py + 1]);
+    stack.push([px, py - 1]);
+  }
+
+  // 边缘平滑处理 - 扩展填充边缘像素
+  var expandedVisited = {};
+  for (var i = 0; i < filledPixels.length; i++) {
+    var fp = filledPixels[i];
+    var fpx = fp[0];
+    var fpy = fp[1];
+
+    // 检查周围8个像素
+    for (var dx = -1; dx <= 1; dx++) {
+      for (var dy = -1; dy <= 1; dy++) {
+        if (dx === 0 && dy === 0) continue;
+        var nx = fpx + dx;
+        var ny = fpy + dy;
+        if (nx < 0 || nx >= 400 || ny < 0 || ny >= 400) continue;
+
+        var nkey = nx + ',' + ny;
+        if (expandedVisited[nkey] || visited[nkey]) continue;
+        expandedVisited[nkey] = true;
+
+        var nidx = (ny * 400 + nx) * 4;
+        var nr = data[nidx];
+        var ng = data[nidx + 1];
+        var nb = data[nidx + 2];
+        var na = data[nidx + 3];
+
+        // 如果是边缘像素（半透明或颜色接近），进行混合填充
+        if (na > 0 && na < 255) {
+          // 半透明边缘像素 - 与填充颜色混合
+          var ratio = na / 255;
+          data[nidx] = Math.round(fillR * (1 - ratio) + nr * ratio);
+          data[nidx + 1] = Math.round(fillG * (1 - ratio) + ng * ratio);
+          data[nidx + 2] = Math.round(fillB * (1 - ratio) + nb * ratio);
+          data[nidx + 3] = 255;
+        } else if (Math.abs(nr - startR) <= 50 &&
+                   Math.abs(ng - startG) <= 50 &&
+                   Math.abs(nb - startB) <= 50 &&
+                   na > 0) {
+          // 颜色接近的边缘像素
+          data[nidx] = fillR;
+          data[nidx + 1] = fillG;
+          data[nidx + 2] = fillB;
+          data[nidx + 3] = fillA;
+        }
+      }
+    }
+  }
+
+  // 写回像素数据
+  drawCtx.putImageData(imageData, 0, 0);
+}
+
+// 处理填充点击
+function handleFillClick(e) {
+  saveDrawHistory();
+  if (drawMode === 'pixel') {
+    var pp = getPixelPointFromEvent(e);
+    pixelFloodFill(pp.x, pp.y, drawTool === 'eraser' ? 'transparent' : drawColor);
+    return;
+  }
+
+  var p = getCanvasPointFromEvent(e);
+  floodFill(p.x, p.y, drawColor);
+}
+
+// 绘画事件处理
+function handleDrawEvent(e) {
+  if (drawMode === 'pixel') {
+    handlePixelDrawEvent(e);
+    return;
+  }
+
+  var p = getCanvasPointFromEvent(e);
+  var x = p.x;
+  var y = p.y;
+  
+  // 设置画笔样式
+  drawCtx.lineWidth = drawSize;
+  drawCtx.lineCap = 'round';
+  drawCtx.lineJoin = 'round';
+  
+  if (drawTool === 'eraser') {
+    drawCtx.globalCompositeOperation = 'destination-out';
+  } else {
+    drawCtx.globalCompositeOperation = 'source-over';
+    drawCtx.strokeStyle = drawColor;
+  }
+  
+  // 如果有上一个点，连线
+  if (drawLastX !== null && drawLastY !== null) {
+    drawCtx.beginPath();
+    drawCtx.moveTo(drawLastX, drawLastY);
+    drawCtx.lineTo(x, y);
+    drawCtx.stroke();
+  } else {
+    // 第一次点击，绘制一个点
+    drawCtx.beginPath();
+    drawCtx.arc(x, y, drawSize / 2, 0, Math.PI * 2);
+    drawCtx.fillStyle = drawTool === 'eraser' ? 'rgba(0,0,0,1)' : drawColor;
+    drawCtx.fill();
+  }
+  drawCtx.globalCompositeOperation = 'source-over';
+  
+  // 记录当前点
+  drawLastX = x;
+  drawLastY = y;
+}
+
+// 导出画板图片：手绘保持 400×400；像素模式保持 64×64 原始尺寸，优先用透明 WebP 降低本地存储占用。
+function exportCanvasImage(canvas, quality) {
+  // 像素画板必须用 PNG 保存原始像素，避免有损 WebP 把边缘压糊。
+  if (canvas && canvas.width === PIXEL_CANVAS_SIZE && canvas.height === PIXEL_CANVAS_SIZE) {
+    return canvas.toDataURL('image/png');
+  }
+  var q = quality == null ? 0.85 : quality;
+  try {
+    var webp = canvas.toDataURL('image/webp', q);
+    if (webp && webp.indexOf('data:image/webp') === 0) {
+      return webp;
+    }
+  } catch (e) {}
+  return canvas.toDataURL('image/png');
+}
+
+function refreshCustomCharacterImages(charData) {
+  if (!charData || !charData.id || !charData.images) return;
+  var idleImg = new Image();
+  idleImg.src = charData.images.idle || '';
+  images[charData.id + '_idle'] = idleImg;
+
+  var attackImg = new Image();
+  attackImg.src = charData.images.attack || '';
+  images[charData.id + '_attack'] = attackImg;
+
+  if (charData.images.bullet) {
+    var bulletImg = new Image();
+    bulletImg.src = charData.images.bullet;
+    images[charData.id + '_bullet'] = bulletImg;
+    if (charData.attackType) {
+      var bulletKey1 = 'bullet_' + charData.attackType;
+      var bulletKey2 = charData.attackType + '_bullet';
+      images[bulletKey1] = bulletImg;
+      images[bulletKey2] = bulletImg;
+    }
+  } else {
+    delete images[charData.id + '_bullet'];
+  }
+}
+
+// 确认绘画
+function confirmDraw() {
+  var exportCanvasForDraw = makeExportCanvasForDraw();
+  var dataUrl = exportCanvasImage(exportCanvasForDraw, drawCurrentKey === 'bullet' ? 0.8 : 0.85);
+
+  if (drawReturnMode === 'detail' && drawEditingCharIndex >= 0) {
+    var charData = customCharacters[drawEditingCharIndex];
+    if (!charData) {
+      showToast('角色不存在，保存失败');
+      return;
+    }
+    if (!charData.images) charData.images = {};
+    charData.drawBoardMode = getLockedDrawBoardMode('detail', drawEditingCharIndex);
+    charData.images[drawCurrentKey] = dataUrl;
+    if (!saveCustomCharacters()) {
+      return;
+    }
+    refreshCustomCharacterImages(charData);
+    document.getElementById('draw-modal').classList.remove('show');
+    openCharDetailModal(drawEditingCharIndex);
+    renderCustomCharGrid();
+    showToast('图片修改成功');
+    drawReturnMode = 'imageSelect';
+    drawEditingCharIndex = -1;
+    return;
+  }
+
+  customImages[drawCurrentKey] = dataUrl;
+  document.getElementById('draw-modal').classList.remove('show');
+  document.getElementById('image-select-modal').classList.add('show');
+  renderImageSelectCards();
+}
+
+// 打开图片选择界面
+function openImageSelectModal() {
+  document.getElementById('create-char-modal').classList.remove('show');
+  document.getElementById('image-select-modal').classList.add('show');
+  // 根据模式更新标题
+  var titleEl = document.querySelector('#image-select-modal .image-select-title');
+  if (titleEl) {
+    titleEl.textContent = canUseCustomImageUpload() ? '上传角色形象' : '制作角色形象';
+  }
+  renderImageSelectCards();
+}
+
+// 渲染图片选择卡片
+function renderImageSelectCards() {
+  var grid = document.getElementById('image-select-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+
+  var cards = [
+    { key: 'idle', label: '待机图片', required: true },
+    { key: 'attack', label: '攻击图片', required: true },
+    { key: 'bullet', label: '子弹/特效', required: false }
+  ];
+
+  for (var i = 0; i < cards.length; i++) {
+    var cardInfo = cards[i];
+    var card = document.createElement('div');
+    card.className = 'image-select-card';
+    card.dataset.key = cardInfo.key;
+
+    var previewHtml = '';
+    if (customImages[cardInfo.key]) {
+      var pixelPreviewStyle = normalizeDrawBoardMode(customDrawBoardMode || 'normal') === 'pixel' ? ' style="image-rendering: pixelated; image-rendering: crisp-edges;"' : '';
+      previewHtml = '<img src="' + customImages[cardInfo.key] + '" alt="' + cardInfo.label + '"' + pixelPreviewStyle + '><div class="edit-hint">点击' + (canUseCustomImageUpload() ? '重新上传' : '编辑') + '</div>';
+      card.classList.add('selected');
+    } else if (cardInfo.key === 'bullet') {
+      if (customSelectedTemplate.isRanged) {
+        previewHtml = '<div class="no-image-text">' + (canUseCustomImageUpload() ? '点击上传子弹' : '绘制子弹') + '</div>';
+      } else {
+        previewHtml = '<div class="no-image-text">' + (canUseCustomImageUpload() ? '点击上传特效' : '绘制特效') + '</div>';
+      }
+    } else {
+      previewHtml = '<div class="no-image-text">' + (canUseCustomImageUpload() ? '点击上传' : '点击绘制') + '</div>';
+    }
+
+    card.innerHTML = '<div class="card-label">' + cardInfo.label + '</div><div class="card-preview">' + previewHtml + '</div><span class="card-check">✓</span>';
+
+    (function(currentCard, currentKey) {
+      var clickHandler = function(e) {
+        if (canUseCustomImageUpload()) {
+          // 达人模式：允许上传本地图片并压缩保存。
+          uploadImageForCustom(currentKey);
+        } else {
+          // 普通模式：首次绘画先锁定角色画板类型，后续所有图片沿用同一模式。
+          if (!customDrawBoardMode) {
+            openDrawBoardModeChoice(function() {
+              openDrawModal(currentKey);
+            });
+          } else {
+            openDrawModal(currentKey);
+          }
+        }
+      };
+      currentCard.addEventListener('click', clickHandler);
+    })(card, cardInfo.key);
+
+    grid.appendChild(card);
+  }
+}
+
+// 上传图片并压缩
+function uploadImageForCustom(key) {
+  var input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  // 注意：不要设置capture属性，iOS会自动显示选择菜单
+  
+  // iOS修复：将input添加到DOM中，iOS有时需要元素在DOM中
+  input.style.position = 'absolute';
+  input.style.left = '-9999px';
+  input.style.opacity = '0';
+  document.body.appendChild(input);
+  
+  // iOS修复：确保change事件能正确触发
+  input.addEventListener('change', function(e) {
+    var file = e.target.files[0];
+    if (!file) {
+      document.body.removeChild(input);
+      return;
+    }
+    
+    // 检查文件大小（限制5MB以内，避免内存溢出）
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('图片太大，请选择小于5MB的图片');
+      document.body.removeChild(input);
+      return;
+    }
+    
+    var reader = new FileReader();
+    reader.onload = function(ev) {
+      var src = ev.target.result;
+      // 压缩图片
+      try {
+        compressImage(src, 200, 200, 0.7, function(compressed) {
+          customImages[key] = compressed;
+          renderImageSelectCards();
+          document.body.removeChild(input);
+        });
+      } catch (err) {
+        console.error('图片压缩失败:', err);
+        showToast('图片处理失败，请尝试其他图片');
+        document.body.removeChild(input);
+      }
+    };
+    reader.onerror = function() {
+      showToast('图片读取失败');
+      document.body.removeChild(input);
+    };
+    reader.readAsDataURL(file);
+  });
+  
+  // iOS修复：必须同步调用click()，不能放在setTimeout中
+  input.click();
+}
+
+// 图片压缩函数（兼容安卓8.1，优先透明 WebP，失败回退 PNG）
+function compressImage(src, maxWidth, maxHeight, quality, callback) {
+  var img = new Image();
+  img.onload = function() {
+    var canvas = document.createElement('canvas');
+    var ctx = canvas.getContext('2d');
+    var width = img.width;
+    var height = img.height;
+
+    if (width > maxWidth || height > maxHeight) {
+      if (width / height > maxWidth / maxHeight) {
+        height = Math.round(height * maxWidth / width);
+        width = maxWidth;
+      } else {
+        width = Math.round(width * maxHeight / height);
+        height = maxHeight;
+      }
+    }
+
+    canvas.width = width;
+    canvas.height = height;
+    // 不填充背景色，保持PNG透明度
+    ctx.drawImage(img, 0, 0, width, height);
+
+    callback(exportCanvasImage(canvas, quality || 0.85));
+  };
+  img.src = src;
+}
+
+// 兼容性压缩回退（已废弃，保留备用）
+function fallbackCompress(sourceCanvas, origWidth, origHeight, targetQuality) {
+  var scale = Math.sqrt(targetQuality);
+  var newWidth = Math.max(64, Math.floor(origWidth * scale));
+  var newHeight = Math.max(64, Math.floor(origHeight * scale));
+  var canvas = document.createElement('canvas');
+  canvas.width = newWidth;
+  canvas.height = newHeight;
+  var ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(sourceCanvas, 0, 0, newWidth, newHeight);
+  return exportCanvasImage(canvas, targetQuality || 0.85);
+}
+
+// 图片选择下一步按钮
+document.getElementById('image-select-next').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  
+  // 检查必填图片
+  if (!customImages.idle) {
+    showToast('请上传待机图片');
+    return;
+  }
+  if (!customImages.attack) {
+    showToast('请上传攻击图片');
+    return;
+  }
+  
+  if (customCreateType === 'logic') {
+    openSkillBlockModal();
+  } else {
+    customCreateStep = 2;
+    openAttrSetModal();
+  }
+});
+
+// 图片选择返回按钮
+document.getElementById('image-select-back').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('image-select-modal').classList.remove('show');
+  document.getElementById('create-char-modal').classList.add('show');
+  customCreateStep = 0;
+});
+
+// 关闭图片选择界面
+document.getElementById('image-select-close').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('image-select-modal').classList.remove('show');
+});
+
+// 打开属性设置面板
+function openAttrSetModal() {
+  document.getElementById('image-select-modal').classList.remove('show');
+  document.getElementById('attr-set-modal').classList.add('show');
+  
+  // 复制模板属性。自制逻辑模式下，保留基础积木表单已经写入的 atk/cooldown。
+  if (customCreateType !== 'logic' && customSelectedTemplate) {
+    customAttrs.hp = customSelectedTemplate.hp;
+    customAttrs.atk = customSelectedTemplate.atk;
+    customAttrs.range = customSelectedTemplate.range;
+    customAttrs.crit = customSelectedTemplate.critChance || 0;
+    customAttrs.cooldown = customSelectedTemplate.cooldown;
+  }
+  
+  // 设置图标
+  var iconEl = document.getElementById('attr-set-icon');
+  if (customImages.idle) {
+    iconEl.innerHTML = '<img src="' + customImages.idle + '" alt="' + customCharName + '">';
+  } else {
+    iconEl.innerHTML = customSelectedTemplate ? customSelectedTemplate.icon : '👤';
+  }
+  iconEl.style.background = '#4a90d9';
+  
+  document.getElementById('attr-set-title').textContent = customCharName;
+  document.getElementById('attr-set-type').textContent = customCreateType === 'logic' ? '积木逻辑' : (customSelectedTemplate ? customSelectedTemplate.typeName : '自制');
+  var skillEditRow = document.getElementById('attr-skill-edit-row');
+  if (skillEditRow) {
+    skillEditRow.style.display = customCreateType === 'logic' ? 'block' : 'none';
+  }
+  
+  // 设置属性值（使用cheat-value样式）
+  var attrModal = document.getElementById('attr-set-modal');
+  var attrValues = attrModal.querySelectorAll('.attr-edit-value');
+  attrValues.forEach(function(el) {
+    var field = el.dataset.field;
+    el.textContent = customAttrs[field] || customAttrs.cooldown;
+  });
+}
+
+// 属性值点击事件（复用小键盘）
+document.querySelectorAll('#attr-set-modal .attr-edit-value').forEach(function(el) {
+  el.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    var field = el.dataset.field;
+    var currentValue = parseInt(el.textContent);
+    var max = parseInt(el.dataset.max);
+    var label = '';
+    switch (field) {
+      case 'hp': label = '生命值'; break;
+      case 'atk': label = '攻击力'; break;
+      case 'range': label = '攻击距离'; break;
+      case 'crit': label = '暴击率(%)'; break;
+      case 'cooldown': label = '冷却时间(ms)'; break;
+    }
+    showNumpad(field, currentValue, max, label);
+  });
+});
+
+// 属性设置完成按钮
+document.getElementById('attr-set-confirm').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  finishCreateChar();
+});
+
+// 属性设置返回按钮
+document.getElementById('attr-set-back').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('attr-set-modal').classList.remove('show');
+  if (isEditingCustomChar) {
+    // 编辑模式：返回角色详情弹窗
+    isEditingCustomChar = false;
+    editingCharIndex = -1;
+    if (currentDetailCharIndex >= 0) {
+      openCharDetailModal(currentDetailCharIndex);
+    }
+  } else {
+    // 创建模式：返回上一步。自制逻辑从属性返回积木表单，模板角色返回图片选择。
+    if (customCreateType === 'logic') {
+      var skillModal = document.getElementById('skill-block-modal');
+      if (skillModal) skillModal.classList.add('show');
+    } else {
+      document.getElementById('image-select-modal').classList.add('show');
+      customCreateStep = 1;
+    }
+  }
+});
+
+// 关闭属性设置面板
+document.getElementById('attr-set-close').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('attr-set-modal').classList.remove('show');
+  if (isEditingCustomChar) {
+    // 编辑模式：重置标志
+    isEditingCustomChar = false;
+    editingCharIndex = -1;
+  }
+});
+
+// 完成创建角色（或编辑角色属性）
+function finishCreateChar() {
+  if (isEditingCustomChar) {
+    // 编辑模式：更新现有角色属性
+    if (editingCharIndex < 0 || editingCharIndex >= customCharacters.length) {
+      showToast('编辑失败');
+      isEditingCustomChar = false;
+      editingCharIndex = -1;
+      return;
+    }
+
+    var charData = customCharacters[editingCharIndex];
+    charData.hp = customAttrs.hp;
+    charData.atk = customAttrs.atk;
+    charData.range = customAttrs.range;
+    charData.critChance = customAttrs.crit;
+    charData.cooldown = customAttrs.cooldown;
+    if (customCreateType === 'logic') {
+      charData.createType = 'logic';
+      charData.typeName = '积木逻辑';
+      charData.isRanged = !(customSkillBlocks && customSkillBlocks[0] && customSkillBlocks[0].action === 'melee');
+      charData.attackType = charData.isRanged ? 'emoji' : 'punch';
+      if (customSkillBlocks) {
+        charData.skillBlocks = clonePlainData(customSkillBlocks, customSkillBlocks);
+      }
+    }
+
+    // 同步更新CHAR_TYPES中的数据
+    var typeIndex = CHAR_TYPES.findIndex(function(t) { return t.id === charData.id; });
+    if (typeIndex >= 0) {
+      CHAR_TYPES[typeIndex].hp = charData.hp;
+      CHAR_TYPES[typeIndex].atk = charData.atk;
+      CHAR_TYPES[typeIndex].range = charData.range;
+      CHAR_TYPES[typeIndex].critChance = charData.critChance;
+      CHAR_TYPES[typeIndex].cooldown = charData.cooldown;
+      CHAR_TYPES[typeIndex].isRanged = charData.isRanged;
+      CHAR_TYPES[typeIndex].attackType = charData.attackType;
+      if (charData.skillBlocks) {
+        try {
+          CHAR_TYPES[typeIndex].skillBlocks = JSON.parse(JSON.stringify(charData.skillBlocks));
+        } catch (e) {
+          CHAR_TYPES[typeIndex].skillBlocks = charData.skillBlocks;
+        }
+      }
+    }
+
+    if (!saveCustomCharacters()) {
+      return;
+    }
+    var attrModalDone = document.getElementById('attr-set-modal');
+    var skillModalDone = document.getElementById('skill-block-modal');
+    if (attrModalDone) attrModalDone.classList.remove('show');
+    if (skillModalDone) skillModalDone.classList.remove('show');
+    renderCustomCharGrid();
+    showToast(customCreateType === 'logic' ? '技能修改成功！' : '属性修改成功！');
+
+    // 重置编辑模式
+    isEditingCustomChar = false;
+    editingCharIndex = -1;
+    return;
+  }
+
+  // 创建模式：创建新角色
+  if (!customSelectedTemplate || !customCharName) {
+    showToast('请完成所有步骤');
+    return;
+  }
+  if (!customImages.idle || !customImages.attack) {
+    showToast('请上传必需的图片');
+    return;
+  }
+
+  var newChar = {
+    id: 'custom_' + Date.now(),
+    name: customCharName,
+    icon: customSelectedTemplate ? customSelectedTemplate.icon : '🧩',
+    images: customImages,
+    drawBoardMode: normalizeDrawBoardMode(customDrawBoardMode || 'normal'),
+    hp: customAttrs.hp,
+    atk: customAttrs.atk,
+    range: customAttrs.range,
+    speed: customSelectedTemplate ? customSelectedTemplate.speed : MOVE_SPEED,
+    cooldown: customAttrs.cooldown,
+    attackType: customCreateType === 'logic' ? ((customSkillBlocks && customSkillBlocks[0] && customSkillBlocks[0].action === 'melee') ? 'punch' : 'emoji') : customSelectedTemplate.attackType,
+    typeName: customCreateType === 'logic' ? '积木逻辑' : customSelectedTemplate.typeName,
+    isRanged: customCreateType === 'logic' ? !(customSkillBlocks && customSkillBlocks[0] && customSkillBlocks[0].action === 'melee') : customSelectedTemplate.isRanged,
+    critChance: customAttrs.crit,
+    season: 'custom',
+    sourceTemplateId: customCreateType === 'logic' ? null : (customSelectedTemplate ? customSelectedTemplate.id : null)
+  };
+
+  if (customCreateType !== 'logic' && customSelectedTemplate) {
+    copyTemplateMechanicProps(newChar, customSelectedTemplate);
+  }
+
+  // 技能配置：模板角色继承模板 skillBlocks；自制逻辑测试使用表单生成的基础 skillBlocks。
+  if (customCreateType === 'logic') {
+    if (!customSkillBlocks) {
+      if (!buildCustomLogicSkillBlocksFromForm()) return;
+    }
+    try {
+      newChar.skillBlocks = JSON.parse(JSON.stringify(customSkillBlocks || []));
+    } catch (e) {
+      newChar.skillBlocks = customSkillBlocks || [];
+    }
+    newChar.createType = 'logic';
+  } else if (customSelectedTemplate && customSelectedTemplate.skillBlocks) {
+    try {
+      newChar.skillBlocks = JSON.parse(JSON.stringify(customSelectedTemplate.skillBlocks));
+    } catch (e) {
+      newChar.skillBlocks = customSelectedTemplate.skillBlocks;
+    }
+    newChar.createType = 'template';
+  }
+
+  applySkillBlockMechanicFallbacks(newChar);
+
+  customCharacters.unshift(newChar);
+  if (!saveCustomCharacters()) {
+    customCharacters.shift();
+    return;
+  }
+
+  // 将自制角色添加到游戏系统，并重新同步一遍本地列表，避免保存成功但管理界面未刷新。
+  syncCustomCharsToSystem();
+
+  var attrModalDone2 = document.getElementById('attr-set-modal');
+  var skillModalDone2 = document.getElementById('skill-block-modal');
+  if (attrModalDone2) attrModalDone2.classList.remove('show');
+  if (skillModalDone2) skillModalDone2.classList.remove('show');
+  renderCustomCharGrid();
+  showToast('角色创建成功！');
+}
+
+// 自制角色返回首页按钮
+var btnCustomHome = document.getElementById('btn-custom-home');
+if (btnCustomHome) {
+  btnCustomHome.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    exitCustomMode();
+  });
+}
+
+
+
+// v21：创建类型选择和基础积木表单事件
+bindCreateTypeCards();
+
+var skillTypeCards = document.querySelectorAll('.skill-type-card');
+for (var stc = 0; stc < skillTypeCards.length; stc++) {
+  skillTypeCards[stc].addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    setSkillBlockMode(this.getAttribute('data-skill-mode'));
+  });
+}
+
+bindSkillBuilderCards();
+bindSkillCategoryTabs();
+updateSkillBuilderVisual();
+
+var skillNumberValues = document.querySelectorAll('#skill-block-modal .skill-number-value');
+for (var snv = 0; snv < skillNumberValues.length; snv++) {
+  skillNumberValues[snv].addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    var minValue = parseInt(this.getAttribute('data-min') || '0', 10);
+    var maxValue = parseInt(this.getAttribute('data-max') || '99999', 10);
+    var title = this.getAttribute('data-title') || '输入数值';
+    var current = parseInt(this.textContent || '0', 10);
+    if (isNaN(current)) current = minValue;
+    showNumpad('skill:' + this.id, current, maxValue, title);
+  });
+}
+
+
+
+var skillTargetSelect = document.getElementById('skill-target');
+if (skillTargetSelect) {
+  skillTargetSelect.addEventListener('change', function(e) {
+    updateSkillParamTitlesAndFields();
+  });
+}
+
+var skillOnHitSelect = document.getElementById('skill-onhit');
+if (skillOnHitSelect) {
+  skillOnHitSelect.addEventListener('change', function(e) {
+    updateSkillParamTitlesAndFields();
+  });
+}
+
+var skillBlockCloseBtn = document.getElementById('skill-block-close');
+if (skillBlockCloseBtn) {
+  skillBlockCloseBtn.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    document.getElementById('skill-block-modal').classList.remove('show');
+  });
+}
+
+var skillBlockBackBtn = document.getElementById('skill-block-back');
+if (skillBlockBackBtn) {
+  skillBlockBackBtn.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    document.getElementById('skill-block-modal').classList.remove('show');
+    if (isEditingCustomChar && customCreateType === 'logic') {
+      var backIndex = editingCharIndex;
+      isEditingCustomChar = false;
+      editingCharIndex = -1;
+      if (backIndex >= 0) openCharDetailModal(backIndex);
+    } else if (skillBlockReturnTarget === 'attr' || isEditingCustomChar || customCreateStep === 2) {
+      document.getElementById('attr-set-modal').classList.add('show');
+    } else {
+      document.getElementById('image-select-modal').classList.add('show');
+      customCreateStep = 1;
+    }
+  });
+}
+
+var skillBlockNextBtn = document.getElementById('skill-block-next');
+if (skillBlockNextBtn) {
+  skillBlockNextBtn.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!buildCustomLogicSkillBlocksFromForm()) return;
+    customCreateStep = 2;
+    var skillModal = document.getElementById('skill-block-modal');
+    if (skillModal) skillModal.classList.remove('show');
+
+    // 自制逻辑角色的属性已经合并到积木表单里，不再进入单独属性面板。
+    if (customCreateType === 'logic') {
+      finishCreateChar();
+      return;
+    }
+
+    openAttrSetModal();
+  });
+}
+
+
+var attrEditSkillBtn = document.getElementById('attr-edit-skill-btn');
+if (attrEditSkillBtn) {
+  attrEditSkillBtn.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (customCreateType !== 'logic') {
+      showToast('只有自制逻辑角色可以编辑技能积木');
+      return;
+    }
+    openSkillBlockModal('attr');
+  });
+}
+
+// ============ 角色分享功能 ============
+
+// 生成随机分享码
+function generateShareCode() {
+  var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 排除容易混淆的字符
+  var code = '';
+  for (var i = 0; i < 8; i++) {
+    code += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return code;
+}
+
+// ============ 旧阿里云 OSS 配置（仅用于兼容历史分享码导入） ============
+// 新版分享码 JSON 已改为上传到 CloudBase 云存储；这里保留旧配置作为旧码兜底。
+var OSS_POST_POLICY = {
+  endpoint: 'polo0818.oss-cn-beijing.aliyuncs.com',
+  bucket: 'polo0818',
+  uploadDir: 'shares/',
+  policy: 'eyJleHBpcmF0aW9uIjoiMjAyNy0wNC0yMVQxNjoxNToyOC4wMThaIiwiY29uZGl0aW9ucyI6W1sic3RhcnRzLXdpdGgiLCIka2V5Iiwic2hhcmVzLyJdLFsiY29udGVudC1sZW5ndGgtcmFuZ2UiLDAsMTA0ODU3Nl1dfQ==',
+  signature: 'vnOXJPqmYvlP9BTd6kjkZMB567I=',
+  accessKeyId: 'LTAI5tA12vazUE2yKJUxnuZ5'
+};
+
+// OSS 公开读 URL（用于导入）
+var OSS_PUBLIC_URL = 'https://polo0818.oss-cn-beijing.aliyuncs.com/shares/';
+
+
+// ============ CloudBase 云存储分享码配置（新版短码） ============
+var POLO_CLOUDBASE_UPLOAD_API = 'https://vvclh-d3ga5az78fa36492c-1424407851.ap-shanghai.app.tcloudbase.com/poloUploadRoleAsset';
+var POLO_CLOUDBASE_SHARE_PUBLIC_URL = 'https://7676-vvclh-d3ga5az78fa36492c-1424407851.tcb.qcloud.la/polo_ball/custom_role_share/';
+
+function getCloudBaseShareJsonUrl(shareCode) {
+  return POLO_CLOUDBASE_SHARE_PUBLIC_URL + shareCode + '/polo_role_' + shareCode + '.json';
+}
+
+// ============ 角色详情弹窗 ============
+var currentDetailCharIndex = -1;
+
+function updateCharDetailShareCodeDisplay(charData) {
+  var shareCodeEl = document.getElementById('char-detail-sharecode');
+  var shareBtn = document.getElementById('char-detail-share');
+  if (!shareCodeEl) return;
+
+  if (shareBtn) {
+    shareBtn.style.display = 'block';
+  }
+
+  if (isImportedCustomRole(charData) && getImportedRoleShareCode(charData)) {
+    shareCodeEl.textContent = getImportedRoleShareCode(charData) + ' (导入角色)';
+    shareCodeEl.style.color = '#2980b9';
+    return;
+  }
+
+  if (charData && charData.shareCode) {
+    var SHARE_CODE_EXPIRE_DAYS = 7;
+    var SHARE_CODE_EXPIRE_MS = SHARE_CODE_EXPIRE_DAYS * 24 * 60 * 60 * 1000;
+    var shareCodeTime = charData.shareCodeTime;
+
+    if (!shareCodeTime || Date.now() - shareCodeTime > SHARE_CODE_EXPIRE_MS) {
+      shareCodeEl.textContent = charData.shareCode + ' (已过期)';
+      shareCodeEl.style.color = '#e74c3c';
+    } else {
+      var daysLeft = Math.ceil((SHARE_CODE_EXPIRE_MS - (Date.now() - shareCodeTime)) / (24 * 60 * 60 * 1000));
+      shareCodeEl.textContent = charData.shareCode + ' (剩余' + daysLeft + '天)';
+      shareCodeEl.style.color = '#27ae60';
+    }
+    return;
+  }
+
+  shareCodeEl.textContent = '未生成';
+  shareCodeEl.style.color = '#999';
+}
+
+
+function openCharDetailModal(charIndex) {
+  var charData = customCharacters[charIndex];
+  if (!charData) return;
+
+  currentDetailCharIndex = charIndex;
+
+  // 设置角色名称
+  document.getElementById('char-detail-name').textContent = charData.name;
+
+  // 设置图片
+  var idleBox = document.getElementById('char-detail-idle');
+  var attackBox = document.getElementById('char-detail-attack');
+  var bulletBox = document.getElementById('char-detail-bullet');
+
+  var detailPixelStyle = normalizeDrawBoardMode(charData.drawBoardMode || 'normal') === 'pixel' ? ' style="image-rendering: pixelated; image-rendering: crisp-edges;"' : '';
+  idleBox.innerHTML = charData.images && charData.images.idle
+    ? '<img src="' + charData.images.idle + '" alt="待机"' + detailPixelStyle + '>'
+    : '<span class="no-img">无图片</span>';
+
+  attackBox.innerHTML = charData.images && charData.images.attack
+    ? '<img src="' + charData.images.attack + '" alt="攻击"' + detailPixelStyle + '>'
+    : '<span class="no-img">无图片</span>';
+
+  bulletBox.innerHTML = charData.images && charData.images.bullet
+    ? '<img src="' + charData.images.bullet + '" alt="子弹"' + detailPixelStyle + '>'
+    : '<span class="no-img">无图片</span>';
+
+  // 设置属性信息（新的布局方式）
+  document.getElementById('char-detail-hp').textContent = charData.hp || 100;
+  document.getElementById('char-detail-atk').textContent = charData.atk || 10;
+  document.getElementById('char-detail-range').textContent = charData.range || 150;
+  document.getElementById('char-detail-cooldown').textContent = (charData.cooldown || 1000) + 'ms';
+  document.getElementById('char-detail-type').textContent = charData.isRanged ? '远程' : '近战';
+
+  var detailEditBtn = document.getElementById('char-detail-edit');
+  if (detailEditBtn) detailEditBtn.textContent = isLogicCustomCharacter(charData) ? '编辑技能积木' : '修改属性';
+
+  // 分享码（显示有效期状态）
+  updateCharDetailShareCodeDisplay(charData);
+
+  // 显示弹窗
+  document.getElementById('char-detail-modal').classList.add('show');
+}
+
+function bindCharDetailImageEditor(boxId, imageKey) {
+  var box = document.getElementById(boxId);
+  if (!box) return;
+  box.addEventListener('click', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (currentDetailCharIndex < 0) return;
+    var charData = customCharacters[currentDetailCharIndex];
+    if (!charData) return;
+    if (!charData.drawBoardMode) {
+      charData.drawBoardMode = 'normal';
+      saveCustomCharacters();
+    }
+    var source = charData.images && charData.images[imageKey] ? charData.images[imageKey] : null;
+    openDrawModal(imageKey, source, 'detail', currentDetailCharIndex);
+  });
+}
+
+bindCharDetailImageEditor('char-detail-idle', 'idle');
+bindCharDetailImageEditor('char-detail-attack', 'attack');
+bindCharDetailImageEditor('char-detail-bullet', 'bullet');
+
+// 关闭详情弹窗
+document.getElementById('char-detail-close').addEventListener('click', function() {
+  document.getElementById('char-detail-modal').classList.remove('show');
+  currentDetailCharIndex = -1;
+});
+
+// 详情弹窗修改属性按钮
+document.getElementById('char-detail-edit').addEventListener('click', function() {
+  if (currentDetailCharIndex < 0) return;
+  var charData = customCharacters[currentDetailCharIndex];
+  if (!charData) return;
+
+  isEditingCustomChar = true;
+  editingCharIndex = currentDetailCharIndex;
+  customCreateType = isLogicCustomCharacter(charData) ? 'logic' : 'template';
+  customSkillBlocks = charData.skillBlocks ? clonePlainData(charData.skillBlocks, charData.skillBlocks) : null;
+
+  customAttrs.hp = charData.hp || 100;
+  customAttrs.atk = charData.atk || 10;
+  customAttrs.range = charData.range || 150;
+  customAttrs.crit = charData.critChance || 0;
+  customAttrs.cooldown = charData.cooldown || 1000;
+
+  document.getElementById('char-detail-modal').classList.remove('show');
+
+  if (isLogicCustomCharacter(charData)) {
+    // 自制逻辑角色直接进入积木表单；属性也在表单里修改。
+    openSkillBlockModal('detail');
+    return;
+  }
+
+  document.getElementById('attr-set-modal').classList.add('show');
+
+  var iconEl = document.getElementById('attr-set-icon');
+  if (charData.images && charData.images.idle) {
+    iconEl.innerHTML = '<img src="' + charData.images.idle + '" alt="' + charData.name + '">';
+  } else {
+    iconEl.innerHTML = '👤';
+  }
+  iconEl.style.background = '#4a90d9';
+
+  document.getElementById('attr-set-title').textContent = charData.name;
+  document.getElementById('attr-set-type').textContent = charData.isRanged ? '远程' : '近战';
+  var skillEditRow = document.getElementById('attr-skill-edit-row');
+  if (skillEditRow) skillEditRow.style.display = 'none';
+
+  var attrModal = document.getElementById('attr-set-modal');
+  var attrValues = attrModal.querySelectorAll('.attr-edit-value');
+  attrValues.forEach(function(el) {
+    var field = el.dataset.field;
+    el.textContent = customAttrs[field] || customAttrs.cooldown;
+  });
+});
+
+
+// 详情弹窗分享按钮
+document.getElementById('char-detail-share').addEventListener('click', function() {
+  if (currentDetailCharIndex >= 0) {
+    shareCustomCharacter(currentDetailCharIndex);
+  }
+});
+
+// 详情弹窗删除按钮
+// 删除确认弹窗相关
+var confirmModal = document.getElementById('confirm-modal');
+var confirmText = document.getElementById('confirm-text');
+var confirmCancelBtn = document.getElementById('confirm-cancel');
+var confirmOkBtn = document.getElementById('confirm-ok');
+var pendingDeleteCharIndex = -1; // 待删除的角色索引
+
+// 确认弹窗取消按钮
+confirmCancelBtn.addEventListener('click', function() {
+  confirmModal.classList.remove('show');
+  pendingDeleteCharIndex = -1;
+});
+
+// 确认弹窗确认按钮
+confirmOkBtn.addEventListener('click', function() {
+  if (pendingDeleteCharIndex >= 0) {
+    var deletedChar = customCharacters[pendingDeleteCharIndex];
+    // 从customCharacters数组中删除
+    customCharacters.splice(pendingDeleteCharIndex, 1);
+    saveCustomCharacters();
+    // 从CHAR_TYPES中删除
+    if (deletedChar) {
+      var charIndex = CHAR_TYPES.findIndex(function(t) { return t.id === deletedChar.id; });
+      if (charIndex !== -1) {
+        CHAR_TYPES.splice(charIndex, 1);
+      }
+      // 从imageList中删除
+      var imgIndex = imageList.indexOf(deletedChar.id);
+      if (imgIndex !== -1) {
+        imageList.splice(imgIndex, 1);
+      }
+      // 从idleOnlyList中删除
+      var idleIndex = idleOnlyList.indexOf(deletedChar.id);
+      if (idleIndex !== -1) {
+        idleOnlyList.splice(idleIndex, 1);
+      }
+      // 从images对象中删除
+      delete images[deletedChar.id + '_idle'];
+      delete images[deletedChar.id + '_attack'];
+      delete images[deletedChar.id + '_bullet'];
+    }
+    document.getElementById('char-detail-modal').classList.remove('show');
+    confirmModal.classList.remove('show');
+    pendingDeleteCharIndex = -1;
+    renderCustomCharGrid();
+    showToast('角色已删除');
+  }
+});
+
+// 删除按钮点击 -> 显示确认弹窗
+document.getElementById('char-detail-delete').addEventListener('click', function() {
+  if (currentDetailCharIndex >= 0) {
+    var deletedChar = customCharacters[currentDetailCharIndex];
+    confirmText.textContent = '确定要删除角色「' + deletedChar.name + '」吗？删除后无法恢复。';
+    pendingDeleteCharIndex = currentDetailCharIndex;
+    confirmModal.classList.add('show');
+  }
+});
+
+// ============ 角色分享功能（纯前端 + OSS） ============
+
+// 判断是否为从分享码/角色广场导入的角色
+function isImportedCustomRole(charData) {
+  if (!charData) return false;
+  return !!(charData.importedFromShareCode || charData.sourceShareCode || charData.roleGalleryImported);
+}
+
+function getImportedRoleShareCode(charData) {
+  if (!charData) return '';
+  return charData.shareCode || charData.sourceShareCode || '';
+}
+
+var pendingShareCharIndex = -1;
+
+function setShareGalleryOptionState(enabled, checked, noteText) {
+  var row = document.getElementById('share-gallery-option-row');
+  var checkbox = document.getElementById('share-upload-gallery-checkbox');
+  if (!row || !checkbox) return;
+  row.style.display = 'flex';
+  checkbox.disabled = !enabled;
+  checkbox.checked = !!checked;
+  if (enabled) {
+    row.className = 'share-gallery-option';
+  } else {
+    row.className = 'share-gallery-option disabled';
+  }
+  var note = row.querySelector ? row.querySelector('.share-gallery-option-note') : null;
+  if (note) note.textContent = noteText || '通过审核后会在角色广场显示';
+}
+
+function setShareModalButtons(mode) {
+  var genBtn = document.getElementById('share-btn-generate');
+  var copyBtn = document.getElementById('share-btn-copy');
+  if (genBtn) genBtn.style.display = mode === 'prepare' ? 'block' : 'none';
+  if (copyBtn) copyBtn.style.display = mode === 'prepare' ? 'none' : 'block';
+}
+
+// 分享角色 - 打开分享弹窗；原创角色默认勾选分享到角色广场，导入角色不可二次上传
+function shareCustomCharacter(charIndex) {
+  var charData = customCharacters[charIndex];
+  if (!charData) {
+    showToast('角色不存在');
+    return;
+  }
+
+  var shareModal = document.getElementById('share-modal');
+  var codeDisplay = document.getElementById('share-code-display');
+  var tipEl = document.querySelector('.share-tip');
+  var genBtn = document.getElementById('share-btn-generate');
+  pendingShareCharIndex = charIndex;
+
+  if (codeDisplay) codeDisplay.value = '';
+  if (genBtn) {
+    genBtn.disabled = false;
+    genBtn.textContent = '生成分享码';
+  }
+
+  if (isImportedCustomRole(charData)) {
+    var importedCode = getImportedRoleShareCode(charData);
+    setShareGalleryOptionState(false, false, '导入角色不可再次投稿到角色广场');
+    setShareModalButtons('result');
+    if (importedCode) {
+      codeDisplay.value = importedCode;
+      tipEl.textContent = '该角色来自导入，可复制原分享码给朋友';
+      shareModal.classList.add('show');
+    } else {
+      showToast('导入角色缺少原分享码，无法再次生成分享码');
+    }
+    return;
+  }
+
+  var alreadySubmittedToGallery = !!(charData.roleGallerySubmitted && charData.roleGallerySubmittedShareCode);
+  if (alreadySubmittedToGallery) {
+    setShareGalleryOptionState(false, false, '该角色已提交过角色广场，不会重复上传');
+    setShareModalButtons('result');
+    codeDisplay.value = charData.roleGallerySubmittedShareCode || charData.shareCode || '';
+    tipEl.textContent = '该角色已提交过角色广场，不会重复上传';
+    shareModal.classList.add('show');
+    return;
+  }
+
+  setShareGalleryOptionState(true, true, '通过审核后会在角色广场显示');
+  setShareModalButtons('prepare');
+  if (codeDisplay) codeDisplay.value = '';
+  if (tipEl) tipEl.textContent = '默认会投稿到角色广场；取消勾选则只生成分享码';
+  shareModal.classList.add('show');
+}
+
+// 分享角色 - 上传到 OSS 并生成短码
+function generateCustomCharacterShare(charIndex, uploadToRoleGallery) {
+  var charData = customCharacters[charIndex];
+  if (!charData) {
+    showToast('角色不存在');
+    return;
+  }
+
+  var shareModal = document.getElementById('share-modal');
+  var codeDisplay = document.getElementById('share-code-display');
+  var tipEl = document.querySelector('.share-tip');
+
+  // 导入来的角色不能二次投稿到角色广场，也不能覆盖原作者 OSS 文件。
+  // 这里只展示导入时携带的原分享码，避免同一个角色被反复生成新码。
+  if (isImportedCustomRole(charData)) {
+    var importedCode = getImportedRoleShareCode(charData);
+    if (importedCode) {
+      codeDisplay.value = importedCode;
+      tipEl.textContent = '该角色来自导入，可复制原分享码给朋友；不会上传到角色广场';
+      shareModal.classList.add('show');
+    } else {
+      showToast('导入角色缺少原分享码，无法再次生成分享码');
+    }
+    return;
+  }
+
+  // 新版分享码使用 CloudBase 云存储保存完整角色 JSON，不再依赖阿里云 OSS Policy。
+
+  var shareCode = charData.shareCode;
+  var shareCodeTime = charData.shareCodeTime;
+  var needNewCode = false;
+  var alreadySubmittedToGallery = !!(charData.roleGallerySubmitted && charData.roleGallerySubmittedShareCode);
+
+  // 已经投稿过角色广场的角色继续使用原分享码，不再重复生成/重复投稿。
+  if (alreadySubmittedToGallery) {
+    shareCode = charData.roleGallerySubmittedShareCode || shareCode;
+    charData.shareCode = shareCode;
+    if (!charData.shareCodeTime && charData.roleGallerySubmittedAt) {
+      charData.shareCodeTime = charData.roleGallerySubmittedAt;
+    }
+    shareCodeTime = charData.shareCodeTime || Date.now();
+  }
+
+  // 判断是否需要重新生成分享码
+  if (alreadySubmittedToGallery) {
+    needNewCode = false;
+  } else if (!shareCode) {
+    // 从未生成过分享码
+    needNewCode = true;
+  }
+
+  if (needNewCode) {
+    // 重新生成分享码（暂不保存时间，等上传成功后再保存）
+    shareCode = generateShareCode();
+    charData.shareCode = shareCode;
+    // 注意：shareCodeTime 将在上传成功后由 uploadToOSS 保存
+  }
+
+  if (alreadySubmittedToGallery && shareCode) {
+    codeDisplay.value = shareCode;
+    tipEl.textContent = '该角色已提交过角色广场，不会重复上传';
+    shareModal.classList.add('show');
+    return;
+  }
+
+  uploadToRoleGallery = !!uploadToRoleGallery && !alreadySubmittedToGallery;
+
+  // 导出完整角色数据（匹配 addCustomCharToSystem 需要的结构）
+  var exportData = {
+    name: charData.name,
+    icon: charData.icon || '👤',
+    images: charData.images,
+    hp: charData.hp,
+    atk: charData.atk,
+    range: charData.range,
+    speed: charData.speed,
+    cooldown: charData.cooldown,
+    attackType: charData.attackType,
+    typeName: charData.typeName || '自制',
+    isRanged: charData.isRanged,
+    critChance: charData.critChance || 0,
+    season: 'custom',
+    version: '1.0',
+    shareCode: shareCode,
+    shareTime: Date.now(),  // 分享上传时间（用于导入时判断过期）
+    roleGallerySubmitted: !!charData.roleGallerySubmitted,
+    roleGallerySubmittedShareCode: charData.roleGallerySubmittedShareCode || '',
+    createdAt: charData.createdAt || new Date().toISOString(),
+    createType: charData.createType,
+    sourceTemplateId: charData.sourceTemplateId,
+    skillBlocks: charData.skillBlocks,
+    canCaptureProjectiles: charData.canCaptureProjectiles,
+    captureRadius: charData.captureRadius,
+    maxCapturedBullets: charData.maxCapturedBullets,
+    damageOnCollision: charData.damageOnCollision,
+    collisionCooldown: charData.collisionCooldown,
+    noAttack: charData.noAttack
+  };
+
+  codeDisplay.value = '上传中...';
+  tipEl.textContent = uploadToRoleGallery ? '正在生成分享码并提交角色广场...' : '正在生成云端分享码...';
+  shareModal.classList.add('show');
+
+  // 上传完整角色 JSON 到 CloudBase 云存储（生成短分享码）
+  uploadToCloudBaseShareJson(shareCode, exportData, codeDisplay, tipEl, charData, needNewCode, uploadToRoleGallery);
+}
+
+// 纯文本码分享（备用方案）
+function shareAsTextCode(charData, shareModal, codeDisplay, tipEl) {
+  try {
+    // 导出完整角色数据（匹配 addCustomCharToSystem 需要的结构）
+    var exportData = {
+      name: charData.name,
+      icon: charData.icon || '👤',
+      images: charData.images,
+      hp: charData.hp,
+      atk: charData.atk,
+      range: charData.range,
+      speed: charData.speed,
+      cooldown: charData.cooldown,
+      attackType: charData.attackType,
+      typeName: charData.typeName || '自制',
+      isRanged: charData.isRanged,
+      critChance: charData.critChance || 0,
+      season: 'custom',
+      version: '1.0',
+      createType: charData.createType,
+      sourceTemplateId: charData.sourceTemplateId,
+      skillBlocks: charData.skillBlocks,
+      canCaptureProjectiles: charData.canCaptureProjectiles,
+      captureRadius: charData.captureRadius,
+      maxCapturedBullets: charData.maxCapturedBullets,
+      damageOnCollision: charData.damageOnCollision,
+      collisionCooldown: charData.collisionCooldown,
+      noAttack: charData.noAttack
+    };
+
+    var jsonStr = JSON.stringify(exportData);
+    var base64Str = btoa(unescape(encodeURIComponent(jsonStr)));
+    var characterCode = 'POLO:' + base64Str;
+
+    codeDisplay.value = characterCode;
+    setShareModalButtons('result');
+    tipEl.textContent = '云端分享码生成失败时的备用文本码，可复制给朋友';
+    shareModal.classList.add('show');
+  } catch (error) {
+    console.error('生成文本码失败:', error);
+    showToast('生成失败: ' + error.message);
+  }
+}
+
+
+// CloudBase 云存储上传完整角色 JSON，返回 8 位短分享码
+function uploadToCloudBaseShareJson(shareCode, charData, codeDisplay, tipEl, originalCharData, isNewCode, uploadToRoleGallery) {
+  var jsonData = JSON.stringify(charData);
+  var payload = {
+    assetKind: 'role_json',
+    shareCode: shareCode,
+    jsonData: jsonData
+  };
+
+  function handleSuccess(data) {
+    if (!data || data.success === false) {
+      throw new Error(data && data.message ? data.message : '云端分享码生成失败');
+    }
+
+    if (originalCharData) {
+      // 只要云端分享 JSON 上传成功，就刷新本地分享码状态。
+      // 这样旧分享码重新生成/重新上传后，详情页不会继续显示“已过期”。
+      originalCharData.shareCode = shareCode;
+      originalCharData.shareCodeTime = Date.now();
+      originalCharData.shareStorage = 'cloudbase';
+      originalCharData.shareJsonUrl = data.url || data.imageUrl || getCloudBaseShareJsonUrl(shareCode);
+      saveCustomCharacters();
+      updateCharDetailShareCodeDisplay(originalCharData);
+      if (typeof renderCustomCharGrid === 'function') {
+        renderCustomCharGrid();
+      }
+    }
+
+    codeDisplay.value = shareCode;
+    setShareModalButtons('result');
+    tipEl.textContent = '分享码已生成！复制发给朋友即可导入';
+    showToast('分享成功！');
+
+    if (uploadToRoleGallery && typeof submitCustomRoleToRoleGallery === 'function') {
+      try {
+        submitCustomRoleToRoleGallery(shareCode, originalCharData || charData).then(function(ok) {
+          if (ok && originalCharData) {
+            originalCharData.roleGallerySubmitted = true;
+            originalCharData.roleGallerySubmittedShareCode = shareCode;
+            originalCharData.roleGallerySubmittedAt = Date.now();
+            originalCharData.shareStorage = 'cloudbase';
+            saveCustomCharacters();
+          }
+        });
+      } catch (galleryError) {
+        console.warn('角色广场投稿调用失败，不影响原分享功能:', galleryError);
+      }
+    }
+  }
+
+  function handleError(error) {
+    console.error('CloudBase分享JSON上传失败:', error);
+    codeDisplay.value = '';
+    setShareModalButtons('prepare');
+    var genBtn = document.getElementById('share-btn-generate');
+    if (genBtn) {
+      genBtn.disabled = false;
+      genBtn.textContent = '重新生成分享码';
+    }
+    tipEl.textContent = '云端分享码生成失败，请稍后再试';
+    showToast('云端分享码生成失败，请稍后再试');
+  }
+
+  if (typeof fetch === 'function') {
+    fetch(POLO_CLOUDBASE_UPLOAD_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      cache: 'no-store',
+      credentials: 'omit'
+    }).then(function(response) {
+      if (!response.ok) throw new Error('上传接口HTTP ' + response.status);
+      return response.text();
+    }).then(function(text) {
+      var data = text ? JSON.parse(text) : {};
+      handleSuccess(data);
+    }).catch(function(fetchError) {
+      // 部分旧 WebView fetch 对跨域/Origin null 支持不稳定，兜底 XHR。
+      try {
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', POLO_CLOUDBASE_UPLOAD_API, true);
+        xhr.timeout = 30000;
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.onreadystatechange = function() {
+          if (xhr.readyState === 4) {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              try {
+                var data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+                handleSuccess(data);
+              } catch (e) {
+                handleError(e);
+              }
+            } else {
+              handleError(new Error('XHR上传HTTP ' + xhr.status));
+            }
+          }
+        };
+        xhr.onerror = function() { handleError(fetchError); };
+        xhr.ontimeout = function() { handleError(new Error('XHR上传超时')); };
+        xhr.send(JSON.stringify(payload));
+      } catch (xhrError) {
+        handleError(xhrError);
+      }
+    });
+  } else {
+    try {
+      var xhr2 = new XMLHttpRequest();
+      xhr2.open('POST', POLO_CLOUDBASE_UPLOAD_API, true);
+      xhr2.timeout = 30000;
+      xhr2.setRequestHeader('Content-Type', 'application/json');
+      xhr2.onreadystatechange = function() {
+        if (xhr2.readyState === 4) {
+          if (xhr2.status >= 200 && xhr2.status < 300) {
+            try {
+              handleSuccess(xhr2.responseText ? JSON.parse(xhr2.responseText) : {});
+            } catch (e) {
+              handleError(e);
+            }
+          } else {
+            handleError(new Error('XHR上传HTTP ' + xhr2.status));
+          }
+        }
+      };
+      xhr2.onerror = function() { handleError(new Error('XHR上传网络失败')); };
+      xhr2.ontimeout = function() { handleError(new Error('XHR上传超时')); };
+      xhr2.send(JSON.stringify(payload));
+    } catch (e) {
+      handleError(e);
+    }
+  }
+}
+
+// OSS Post Object 上传
+function uploadToOSS(shareCode, charData, codeDisplay, tipEl, originalCharData, isNewCode, uploadToRoleGallery) {
+  var fileName = OSS_POST_POLICY.uploadDir + shareCode + '.json';
+  var jsonData = JSON.stringify(charData);
+
+  // 构建 FormData
+  var formData = new FormData();
+  formData.append('OSSAccessKeyId', OSS_POST_POLICY.accessKeyId);
+  formData.append('policy', OSS_POST_POLICY.policy);
+  formData.append('Signature', OSS_POST_POLICY.signature);
+  formData.append('key', fileName);
+  formData.append('success_action_status', '200');
+  formData.append('Content-Type', 'application/json');
+  formData.append('file', new Blob([jsonData], { type: 'application/json' }), shareCode + '.json');
+
+  // 发送请求
+  var url = 'https://' + OSS_POST_POLICY.endpoint;
+  fetch(url, {
+    method: 'POST',
+    body: formData
+  })
+  .then(function(response) {
+    if (response.status !== 200) {
+      throw new Error('上传失败，状态码: ' + response.status);
+    }
+    // 上传成功，保存分享码时间到本地（确保时间准确）
+    if (isNewCode && originalCharData) {
+      originalCharData.shareCodeTime = Date.now();
+      saveCustomCharacters();
+    }
+    codeDisplay.value = shareCode;
+    setShareModalButtons('result');
+    tipEl.textContent = '分享码已生成！复制发给朋友即可导入';
+    showToast('分享成功！');
+
+    // 额外接入 VVCLH CloudBase 通用后台审核。
+    // 只有玩家确认上传时才投稿；失败不影响原有 OSS 分享/保存/导入功能。
+    if (uploadToRoleGallery && typeof submitCustomRoleToRoleGallery === 'function') {
+      try {
+        submitCustomRoleToRoleGallery(shareCode, originalCharData || charData).then(function(ok) {
+          if (ok && originalCharData) {
+            originalCharData.roleGallerySubmitted = true;
+            originalCharData.roleGallerySubmittedShareCode = shareCode;
+            originalCharData.roleGallerySubmittedAt = Date.now();
+            saveCustomCharacters();
+          }
+        });
+      } catch (galleryError) {
+        console.warn('角色广场投稿调用失败，不影响原分享功能:', galleryError);
+      }
+    }
+  })
+  .catch(function(error) {
+    console.error('OSS上传失败:', error);
+    // 上传失败，切换到文本码
+    tipEl.textContent = '上传失败，使用文本码分享';
+    shareAsTextCode(charData, document.getElementById('share-modal'), codeDisplay, tipEl);
+    showToast('上传失败，已切换为文本码');
+  });
+}
+
+// 生成分享码按钮
+var shareGenerateBtn = document.getElementById('share-btn-generate');
+if (shareGenerateBtn) {
+  shareGenerateBtn.addEventListener('click', function() {
+    if (pendingShareCharIndex < 0) return;
+    var checkbox = document.getElementById('share-upload-gallery-checkbox');
+    var uploadToRoleGallery = checkbox && !checkbox.disabled && checkbox.checked;
+    shareGenerateBtn.disabled = true;
+    shareGenerateBtn.textContent = '生成中...';
+    generateCustomCharacterShare(pendingShareCharIndex, uploadToRoleGallery);
+  });
+}
+
+// 关闭分享弹窗
+document.getElementById('share-close').addEventListener('click', function() {
+  document.getElementById('share-modal').classList.remove('show');
+});
+
+// 复制角色码或分享码
+document.getElementById('share-btn-copy').addEventListener('click', function() {
+  var textarea = document.getElementById('share-code-display');
+  var code = textarea.value;
+
+  if (!code || code === '上传中...' || code === '----') {
+    showToast('请先生成分享码');
+    return;
+  }
+
+  // 复制内容
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(code).then(function() {
+      showToast(code.indexOf('POLO:') === 0 ? '角色码已复制！' : '分享码已复制！');
+    }).catch(function() {
+      textarea.select();
+      document.execCommand('copy');
+      showToast('已复制！');
+    });
+  } else {
+    textarea.select();
+    document.execCommand('copy');
+    showToast('已复制！');
+  }
+});
+
+// ============ 角色导入功能 ============
+
+// 打开导入弹窗
+document.getElementById('btn-import-char').addEventListener('click', function(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  document.getElementById('import-modal').classList.add('show');
+  document.getElementById('import-code-input').value = '';
+  document.getElementById('import-status').textContent = '支持：8位分享码 或 POLO文本码';
+  document.getElementById('import-code-input').focus();
+});
+
+// 关闭导入弹窗
+document.getElementById('import-close').addEventListener('click', function() {
+  document.getElementById('import-modal').classList.remove('show');
+});
+
+// iOS输入框修复：确保导入文本框可以正常获取焦点和输入
+document.getElementById('import-code-input').addEventListener('touchstart', function(e) {
+  e.stopPropagation();
+  this.focus();
+}, { passive: true });
+
+// 导入角色 - 支持两种方式
+document.getElementById('import-btn-confirm').addEventListener('click', function() {
+  var codeInput = document.getElementById('import-code-input').value.trim();
+  var statusEl = document.getElementById('import-status');
+
+  if (!codeInput) {
+    statusEl.textContent = '请输入角色码或分享码';
+    return;
+  }
+
+  if (!canImportCustomCharacter(statusEl)) {
+    return;
+  }
+
+  // 自动判断格式
+  if (codeInput.indexOf('POLO:') === 0) {
+    // 文本码导入
+    importFromTextCode(codeInput, statusEl);
+  } else if (codeInput.length === 8 && /^[A-Z0-9]+$/.test(codeInput.toUpperCase())) {
+    // 8位短码 -> OSS 导入
+    importFromOSS(codeInput.toUpperCase(), statusEl);
+  } else {
+    statusEl.textContent = '格式无效：请粘贴 POLO:文本码 或输入8位分享码';
+  }
+});
+
+
+// 导入容量检查：所有导入入口统一使用，避免角色广场绕过槽位上限
+function canImportCustomCharacter(statusEl) {
+  loadCustomCharacters();
+  if (customCharacters.length >= MAX_CUSTOM_CHARS) {
+    var msg = '槽位已满，无法导入。请先删除一个自制角色，或解锁更多槽位。';
+    if (statusEl) statusEl.textContent = msg;
+    if (typeof showToast === 'function') showToast(msg);
+    return false;
+  }
+  return true;
+}
+
+// 导入角色分享归属处理
+// 规则：导入别人的角色时，来源分享码只作为记录，不再继承为自己的可复用 shareCode。
+// 这样 B 导入 A 的角色后再次分享，会生成 B 自己的新码，不会覆盖 A 的云端文件。
+function normalizeImportedShareOwnership(charData, sourceShareCode, sourceType) {
+  if (!charData) return charData;
+
+  var originalShareCode = charData.shareCode || sourceShareCode || charData.sourceShareCode || '';
+  var originalShareTime = charData.shareCodeTime || charData.shareTime || charData.sourceShareCodeTime || Date.now();
+
+  if (originalShareCode) {
+    charData.shareCode = originalShareCode;
+    charData.shareCodeTime = originalShareTime;
+    charData.sourceShareCode = originalShareCode;
+    charData.sourceShareCodeTime = originalShareTime;
+  }
+
+  charData.sourceShareType = sourceType || (sourceShareCode ? 'oss' : 'text');
+  charData.importedFromShareCode = true;
+  charData.roleGalleryImported = true;
+  charData.importedAt = new Date().toISOString();
+
+  // 导入角色不能二次投稿到角色广场。
+  // 保留原分享码是为了避免同一个角色在不同设备反复生成新码；
+  // 但分享弹窗只会展示原码，不会重新上传/覆盖 OSS，也不会再投稿。
+  delete charData.roleGallerySubmitted;
+  delete charData.roleGallerySubmittedShareCode;
+  delete charData.roleGallerySubmittedAt;
+
+  return charData;
+}
+
+// 文本码导入
+function importFromTextCode(codeInput, statusEl) {
+  if (!canImportCustomCharacter(statusEl)) {
+    return;
+  }
+  try {
+    var base64Str = codeInput.substring(5);
+    var jsonStr = decodeURIComponent(escape(atob(base64Str)));
+    var charData = JSON.parse(jsonStr);
+
+    if (!charData.name) {
+      throw new Error('角色数据缺少名称');
+    }
+
+    // 敏感词校验
+    var sensitiveCheck = checkSensitiveWord(charData.name);
+    if (!sensitiveCheck.valid) {
+      throw new Error('角色名称包含敏感词，无法导入');
+    }
+
+    // 设置必要的字段，填补缺失的默认值
+    charData.id = 'custom_' + Date.now();
+    charData.icon = charData.icon || '👤';
+    charData.hp = charData.hp || 100;
+    charData.atk = charData.atk || 10;
+    charData.range = charData.range || 150;
+    charData.speed = charData.speed || MOVE_SPEED;
+    charData.cooldown = charData.cooldown || 1000;
+    charData.attackType = charData.attackType || 'ball';
+    charData.typeName = charData.typeName || '自制';
+    charData.isRanged = charData.isRanged !== undefined ? charData.isRanged : true;
+    charData.critChance = charData.critChance || 0;
+    charData.drawBoardMode = normalizeDrawBoardMode(charData.drawBoardMode || 'normal');
+    charData.season = 'custom';
+    normalizeImportedShareOwnership(charData, charData.shareCode || charData.sourceShareCode || '', 'text');
+
+    customCharacters.unshift(charData);
+    if (!saveCustomCharacters()) {
+      customCharacters.shift();
+      statusEl.textContent = '导入失败：存储空间不足';
+      return;
+    }
+    addCustomCharToSystem(charData);
+    renderCustomCharGrid();
+    document.getElementById('import-modal').classList.remove('show');
+    showToast('角色「' + charData.name + '」导入成功！');
+  } catch (error) {
+    console.error('文本码导入失败:', error);
+    statusEl.textContent = '导入失败: ' + error.message;
+  }
+}
+
+function fetchCloudBaseRoleJsonByShareCode(shareCode) {
+  var url = POLO_CLOUDBASE_UPLOAD_API + '?action=getRoleJson&shareCode=' + encodeURIComponent(shareCode) + '&_t=' + Date.now();
+
+  function parseCloudBaseRoleJson(data) {
+    if (!data || data.success === false) {
+      throw new Error(data && data.message ? data.message : 'CloudBase 分享码读取失败');
+    }
+    var charData = data.data || data.roleData || data.charData || data;
+    if (!charData || !charData.name) {
+      throw new Error('CloudBase 角色数据无效');
+    }
+    return charData;
+  }
+
+  if (typeof fetch === 'function') {
+    return fetch(url, { cache: 'no-store', credentials: 'omit' })
+      .then(function(response) {
+        if (!response.ok) throw new Error('CloudBase导入HTTP ' + response.status);
+        return response.text();
+      })
+      .then(function(text) {
+        var data = text ? JSON.parse(text) : {};
+        return parseCloudBaseRoleJson(data);
+      })
+      .catch(function(fetchError) {
+        // 部分旧 WebView fetch 对跨域/Origin null 支持不稳定，兜底 XHR。
+        return new Promise(function(resolve, reject) {
+          try {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', url, true);
+            xhr.timeout = 30000;
+            xhr.onreadystatechange = function() {
+              if (xhr.readyState === 4) {
+                if (xhr.status >= 200 && xhr.status < 300) {
+                  try {
+                    var data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+                    resolve(parseCloudBaseRoleJson(data));
+                  } catch (e) {
+                    reject(e);
+                  }
+                } else {
+                  reject(fetchError);
+                }
+              }
+            };
+            xhr.onerror = function() { reject(fetchError); };
+            xhr.ontimeout = function() { reject(new Error('CloudBase导入超时')); };
+            xhr.send();
+          } catch (xhrError) {
+            reject(xhrError);
+          }
+        });
+      });
+  }
+
+  return new Promise(function(resolve, reject) {
+    try {
+      var xhr2 = new XMLHttpRequest();
+      xhr2.open('GET', url, true);
+      xhr2.timeout = 30000;
+      xhr2.onreadystatechange = function() {
+        if (xhr2.readyState === 4) {
+          if (xhr2.status >= 200 && xhr2.status < 300) {
+            try {
+              var data = xhr2.responseText ? JSON.parse(xhr2.responseText) : {};
+              resolve(parseCloudBaseRoleJson(data));
+            } catch (e) {
+              reject(e);
+            }
+          } else {
+            reject(new Error('CloudBase导入HTTP ' + xhr2.status));
+          }
+        }
+      };
+      xhr2.onerror = function() { reject(new Error('CloudBase导入网络失败')); };
+      xhr2.ontimeout = function() { reject(new Error('CloudBase导入超时')); };
+      xhr2.send();
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function fetchLegacyOssRoleJson(shareCode) {
+  var oldOssUrl = OSS_PUBLIC_URL + shareCode + '.json';
+  return fetch(oldOssUrl, { cache: 'no-store', credentials: 'omit' }).then(function(oldResponse) {
+    if (!oldResponse.ok) {
+      throw new Error('分享码无效，请确认后重试');
+    }
+    return oldResponse.json();
+  });
+}
+
+// 8位短码导入：优先通过 CloudBase HTTP 云函数中转读取，兼容旧阿里云 OSS
+function importFromOSS(shareCode, statusEl) {
+  if (!canImportCustomCharacter(statusEl)) {
+    return Promise.resolve(false);
+  }
+  if (statusEl) statusEl.textContent = '正在从云端获取...';
+
+  return fetchCloudBaseRoleJsonByShareCode(shareCode)
+    .catch(function(cloudError) {
+      console.warn('CloudBase分享码导入失败，尝试旧OSS分享码:', cloudError);
+      return fetchLegacyOssRoleJson(shareCode);
+    })
+    .then(function(charData) {
+      if (!charData.name) {
+        throw new Error('角色数据缺少名称');
+      }
+
+      // 敏感词校验
+      var sensitiveCheck = checkSensitiveWord(charData.name);
+      if (!sensitiveCheck.valid) {
+        throw new Error('角色名称包含敏感词，无法导入');
+      }
+
+      // 设置必要的字段，填补缺失的默认值
+      charData.id = 'custom_' + Date.now();
+      charData.icon = charData.icon || '👤';
+      charData.hp = charData.hp || 100;
+      charData.atk = charData.atk || 10;
+      charData.range = charData.range || 150;
+      charData.speed = charData.speed || MOVE_SPEED;
+      charData.cooldown = charData.cooldown || 1000;
+      charData.attackType = charData.attackType || 'ball';
+      charData.typeName = charData.typeName || '自制';
+      charData.isRanged = charData.isRanged !== undefined ? charData.isRanged : true;
+      charData.critChance = charData.critChance || 0;
+      charData.drawBoardMode = normalizeDrawBoardMode(charData.drawBoardMode || 'normal');
+
+      charData.season = 'custom';
+      normalizeImportedShareOwnership(charData, shareCode, 'oss');
+
+      customCharacters.unshift(charData);
+      if (!saveCustomCharacters()) {
+        customCharacters.shift();
+        if (statusEl) statusEl.textContent = '导入失败：存储空间不足';
+        return false;
+      }
+      addCustomCharToSystem(charData);
+      renderCustomCharGrid();
+      var importModal = document.getElementById('import-modal');
+      if (importModal) importModal.classList.remove('show');
+      if (statusEl) statusEl.textContent = '导入成功';
+      showToast('角色「' + charData.name + '」导入成功！');
+      return charData;
+    })
+    .catch(function(error) {
+      console.error('OSS导入失败:', error);
+      if (statusEl) statusEl.textContent = '导入失败: ' + error.message;
+      return false;
+    });
+}
+
+// 小键盘输入回调处理（用于属性设置）
+var originalNumpadCallback = numpadCallback;
+numpadCallback = function(field, value) {
+  // 先检查是否是属性设置面板的字段
+  if (field === 'hp' || field === 'atk' || field === 'range' || field === 'crit' || field === 'cooldown') {
+    var attrModal = document.getElementById('attr-set-modal');
+    if (attrModal && attrModal.classList.contains('show')) {
+      customAttrs[field] = value;
+      var el = attrModal.querySelector('.attr-edit-value[data-field="' + field + '"]');
+      if (el) el.textContent = value;
+      return;
+    }
+  }
+  // 其他情况调用原始回调
+  if (originalNumpadCallback) {
+    originalNumpadCallback(field, value);
+  }
+};
+
+
+var drawModeChoiceNormalBtn = document.getElementById('draw-mode-choice-normal');
+if (drawModeChoiceNormalBtn) {
+  drawModeChoiceNormalBtn.addEventListener('click', function() {
+    confirmDrawBoardModeChoice('normal');
+    renderImageSelectCards();
+  });
+}
+var drawModeChoicePixelBtn = document.getElementById('draw-mode-choice-pixel');
+if (drawModeChoicePixelBtn) {
+  drawModeChoicePixelBtn.addEventListener('click', function() {
+    confirmDrawBoardModeChoice('pixel');
+    renderImageSelectCards();
+  });
+}
+
+// ============ 绘画弹窗事件绑定 ============
+document.getElementById('draw-cancel').addEventListener('click', function() {
+  document.getElementById('draw-modal').classList.remove('show');
+  if (drawReturnMode === 'imageSelect') {
+    document.getElementById('image-select-modal').classList.add('show');
+  }
+  drawReturnMode = 'imageSelect';
+  drawEditingCharIndex = -1;
+});
+
+document.getElementById('draw-confirm').addEventListener('click', confirmDraw);
+
+document.getElementById('draw-pen').addEventListener('click', function() {
+  drawTool = 'pen';
+  this.classList.add('active');
+  document.getElementById('draw-eraser').classList.remove('active');
+  document.getElementById('draw-fill').classList.remove('active');
+});
+
+document.getElementById('draw-eraser').addEventListener('click', function() {
+  drawTool = 'eraser';
+  this.classList.add('active');
+  document.getElementById('draw-pen').classList.remove('active');
+  document.getElementById('draw-fill').classList.remove('active');
+});
+
+document.getElementById('draw-fill').addEventListener('click', function() {
+  drawTool = 'fill';
+  this.classList.add('active');
+  document.getElementById('draw-pen').classList.remove('active');
+  document.getElementById('draw-eraser').classList.remove('active');
+});
+
+document.getElementById('draw-undo').addEventListener('click', undoDraw);
+
+document.getElementById('draw-clear').addEventListener('click', clearDrawCanvas);
+
+document.getElementById('draw-size').addEventListener('input', function() {
+  drawSize = parseInt(this.value);
+  document.getElementById('draw-size-value').textContent = drawSize;
+});
+
+var drawModeToggleBtn = document.getElementById('draw-mode-toggle');
+if (drawModeToggleBtn) {
+  drawModeToggleBtn.addEventListener('click', function() {
+    setDrawMode(drawMode, false);
+  });
+}
+
+var drawCanvasEl = document.getElementById('draw-canvas');
+
+drawCanvasEl.addEventListener('mousedown', function(e) {
+  if (drawTool === 'fill') {
+    handleFillClick(e);
+    return;
+  }
+  isDrawing = true;
+  saveDrawHistory();
+  handleDrawEvent(e);
+});
+
+drawCanvasEl.addEventListener('mousemove', function(e) {
+  if (isDrawing) handleDrawEvent(e);
+});
+
+drawCanvasEl.addEventListener('mouseup', function() {
+  isDrawing = false;
+  drawLastX = null;
+  drawLastY = null;
+});
+
+drawCanvasEl.addEventListener('mouseleave', function() {
+  isDrawing = false;
+  drawLastX = null;
+  drawLastY = null;
+});
+
+drawCanvasEl.addEventListener('touchstart', function(e) {
+  e.preventDefault();
+  if (e.touches && e.touches.length >= 2) {
+    isDrawing = false;
+    drawLastX = null;
+    drawLastY = null;
+    drawPinchActive = true;
+    drawPinchStartDistance = getTouchDistance(e.touches[0], e.touches[1]);
+    drawPinchStartScale = drawViewScale;
+    drawPinchStartCenter = getTouchCenter(e.touches[0], e.touches[1]);
+    drawPinchStartOffsetX = drawViewOffsetX;
+    drawPinchStartOffsetY = drawViewOffsetY;
+    return;
+  }
+  drawPinchActive = false;
+  if (drawTool === 'fill') {
+    handleFillClick(e);
+    return;
+  }
+  isDrawing = true;
+  saveDrawHistory();
+  handleDrawEvent(e);
+}, { passive: false });
+
+drawCanvasEl.addEventListener('touchmove', function(e) {
+  e.preventDefault();
+  if (e.touches && e.touches.length >= 2 && drawPinchActive) {
+    var distance = getTouchDistance(e.touches[0], e.touches[1]);
+    if (drawPinchStartDistance > 0) {
+      drawViewScale = drawPinchStartScale * (distance / drawPinchStartDistance);
+    }
+    var center = getTouchCenter(e.touches[0], e.touches[1]);
+    drawViewOffsetX = drawPinchStartOffsetX + (center.x - drawPinchStartCenter.x);
+    drawViewOffsetY = drawPinchStartOffsetY + (center.y - drawPinchStartCenter.y);
+    clampDrawView();
+    applyDrawViewTransform();
+    return;
+  }
+  if (isDrawing && (!e.touches || e.touches.length === 1)) handleDrawEvent(e);
+}, { passive: false });
+
+drawCanvasEl.addEventListener('touchend', function(e) {
+  if (e && e.touches && e.touches.length >= 2) return;
+  isDrawing = false;
+  drawPinchActive = false;
+  drawLastX = null;
+  drawLastY = null;
+}, { passive: false });

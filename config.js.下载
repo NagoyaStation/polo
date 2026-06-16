@@ -1,0 +1,1379 @@
+// 配置文件 - 常量、角色定义、全局变量
+// 注意：全局变量使用 var 声明以兼容 Android 8.1
+
+/*
+ * ============================================================
+ *                    快速搜索关键词
+ * ============================================================
+ *
+ * 【角色攻击类型】搜索: attackType === 'xxx'
+ *   traffic     交通指挥(召唤车辆)
+ *   pingpong    乒乓男神
+ *   knife       厨师
+ *   thinker     沉思者(捕获子弹)
+ *   cowboy      西部牛仔
+ *   clock       时空旅者
+ *   magician    魔术师
+ *   avanti      阿凡提(反弹子弹)
+ *   boss        老大(每10秒召唤小弟)
+ *
+ * 【关键机制】
+ *   暴击系统      -> 搜索 "dealDamage"
+ *   深思者捕获    -> 搜索 "canCaptureProjectiles"
+ *   子弹可捕获    -> 搜索 "canCapture"
+ *   经典模式判定  -> 搜索 "currentGameMode === 'classic'"
+ *   阵营模式判定  -> 搜索 "currentGameMode === 'faction'"
+ *
+ * 【角色定义】搜索: id: 'xxx'
+ *   例如搜索 "id: 'traffic'" 找到交通指挥配置
+ *
+ * 【子弹类】通用子弹 EmojiProjectile 支持穿透/捕获参数
+ *   piercing:true      -> 穿透（不消失）
+ *   canCapture:false   -> 不可捕获
+ *
+ * 【模块定位】搜索对应注释标记
+ *   "// ============ 角色类"     -> Character类定义
+ *   "// ============ 特效类"     -> 特效类定义
+ *   "// ============ 游戏主循环" -> update/render
+ *   "// ============ 阵营模式"   -> 阵营模式逻辑
+ *   "// ============ 经典模式"   -> 经典模式逻辑
+ *
+ * ============================================================
+ */
+
+// ============ 常量 ============
+var MOVE_SPEED = 2;          // 统一移动速度
+var KITE_MARGIN = 0.85;      // 远程保持在最远距离的85%~100%之间
+var DODGE_STRENGTH = 1.2;    // 走位偏移强度
+var STRAFE_SPEED = 1.5;      // 横向走位速度
+
+// ============ PVE模式分辨率适配配置 ============
+var DESIGN_WIDTH = 1280;    // 设计分辨率宽度
+var DESIGN_HEIGHT = 720;    // 设计分辨率高度
+var BASE_CHAR_RADIUS = 20;  // 设计分辨率下的角色基础半径
+var PVE_SCALE = 1;          // PVE模式缩放比例（运行时计算）
+var PVE_SCALE_X = 1;        // PVE模式水平缩放比例
+var PVE_SCALE_Y = 1;        // PVE模式垂直缩放比例
+
+// ============ 角色定义 ============
+var CHAR_TYPES = [
+  // ===== 前两个角色 =====
+  {
+    id: 'traffic', name: '交通指挥', color: '#FF6347', icon: '🚦',
+    hp: 1000, atk: 200, range: 500, speed: MOVE_SPEED, cooldown: 3000,
+    attackType: 'car', desc: '每3秒召唤车辆穿透敌人(不可捕获)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    carSpeed: 10, carInterval: 3000,
+    width: 120, height: 40,  // 图片尺寸（3:1比例），碰撞用radius=20（中间1:1区域）
+    skillBlocks: [
+      {
+        action: 'shoot', projectileType: 'emoji', emoji: '🚗', speed: 10, imageKey: 'car', sound: 'traffic_attack',
+        spawn: { type: 'bottomAtTarget', targetYOffset: -50 },
+        options: { piercing: true, canCapture: false, canReflect: false, imgSize: { w: 40, h: 80 }, hitRadius: 40 }
+      }
+    ]
+  },
+  {
+    id: 'cardmaster', name: '卡牌大师', color: '#f39c12', icon: '🃏',
+    hp: 1000, atk: 5, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 5000,
+    attackType: 'cards', desc: '抽牌发射(10×总点数)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'drawCards', sound: 'cardmaster_attack' }
+    ]
+  },
+  {
+    id: 'drunk', name: '啤酒大师', color: '#e74c3c', icon: '🍺',
+    hp: 1000, atk: 30, range: 250, speed: MOVE_SPEED * 1.2, cooldown: 2000,
+    attackType: 'bottle', desc: '丢酒瓶(慢速远程)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'bottle', speed: 5, sound: 'drunk_attack' }
+    ]
+  },
+  // ===== S1赛季角色 =====
+  {
+    id: 'pingpong', name: '乒乓男神', color: '#ffcc00', icon: '🏓',
+    hp: 1000, atk: 50, range: 500, speed: MOVE_SPEED, cooldown: 3000,
+    attackType: 'pingpong', desc: '乒乓球穿透反弹,追球接住再发射', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    maxBullets: 1,
+    skillBlocks: [
+      { action: 'pingpong' }
+    ]
+  },
+  {
+    id: 'timelord', name: '时空旅者', color: '#00bcd4', icon: '⏰',
+    hp: 1000, atk: 100, range: 300, speed: MOVE_SPEED * 1.2, cooldown: 2000,
+    attackType: 'clock', desc: '每2秒生成时钟子弹,1秒后召唤分身(50%血量)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    cloneHpRatio: 0.5,
+    skillBlocks: [
+      { action: 'clockBullet' }
+    ]
+  },
+  {
+    id: 'magician', name: '魔术师', color: '#9b59b6', icon: '🎩',
+    hp: 1000, atk: 75, range: 200, speed: MOVE_SPEED, cooldown: 1000,
+    attackType: 'rabbit', desc: '发射兔子子弹，攻击后0.5秒瞬移', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    teleportDelay: 0.5, teleportRange: 200,
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'emoji', emoji: '🐰', speed: 7, rotationSpeed: 5 },
+      { action: 'teleport', delay: 500, range: 200, cooldown: 0 }
+    ]
+  },
+  {
+    id: 'chef', name: '厨师', color: '#ff6b6b', icon: '👨‍🍳',
+    hp: 800, atk: 200, range: 350, speed: MOVE_SPEED, cooldown: 500,
+    attackType: 'knife', desc: '双菜刀穿透攻击(共2把,需拾取)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    maxKnives: 2,
+    skillBlocks: [
+      {
+        action: 'shoot',
+        projectileType: 'pickupProjectile',
+        imageKey: 'knife',
+        ammo: { max: 2, restoreOnPickup: true },
+        movement: { type: 'linear', stopOnBoundary: true },
+        pickup: { ownerOnly: true, restoreAmmo: 1 }
+      }
+    ]
+  },
+  {
+    id: 'thinker', name: '沉思者', color: '#4a4a6a', icon: '🤔',
+    hp: 800, atk: 40, range: 50, speed: MOVE_SPEED * 0.7, cooldown: 900,
+    attackType: 'melee', desc: '捕获子弹绕圈旋转(最多10个)', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'S1',
+    canCaptureProjectiles: true, captureRadius: 50, maxCapturedBullets: 10,
+    skillBlocks: [
+      {
+        action: 'captureProjectile',
+        capture: { radius: 50, inherit: ['appearance', 'damage'], destroyOriginal: true, maxCount: 10 },
+        afterCapture: { type: 'orbit' }
+      }
+    ]
+  },
+  {
+    id: 'rugby', name: '野蛮橄榄球', color: '#8B4513', icon: '🏉',
+    hp: 1000, atk: 200, range: 200, speed: 2.2, cooldown: 3000,
+    attackType: 'charge', desc: '每3秒朝敌人冲撞，击退敌人', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'S1',
+    chargeDistance: 220, knockbackDistance: 100, chargeWindup: 0.5,
+    skillBlocks: [
+      { action: 'chargeWindup' }
+    ]
+  },
+  {
+    id: 'cowboy', name: '西部牛仔', color: '#8B4513', icon: '🤠',
+    hp: 900, atk: 60, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 2500,
+    attackType: 'cowboy', desc: '左右双枪连射(最多7发)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    maxBullets: 7,
+    skillBlocks: [
+      {
+        action: 'shoot',
+        projectileType: 'emoji',
+        emoji: '●',
+        speed: 8,
+        pattern: 'horizontalSide',
+        distance: 100,
+        imageKey: 'bullet_cowboy',
+        options: { imgSize: { w: 20, h: 10 }, hitRadius: 10, baseRotation: -Math.PI / 2 }
+      }
+    ]
+  },
+  {
+    id: 'worker', name: '工作狂', color: '#27ae60', icon: '💼',
+    hp: 1000, atk: 25, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 2000,
+    attackType: 'briefcase', desc: '丢公文包(远程)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'briefcase', speed: 6, sound: 'worker_attack' }
+    ]
+  },
+  {
+    id: 'witch', name: '气质女人', color: '#2980b9', icon: '💅',
+    hp: 1000, atk: 15, range: 440, speed: MOVE_SPEED * 1.2, cooldown: 3000,
+    attackType: 'nails', desc: '指甲五连发', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'nail', speed: 6, burstCount: 5, burstInterval: 120, sound: 'elegant_attack' }
+    ]
+  },
+  {
+    id: 'miaobi', name: '妙笔233娘', color: '#FF69B4', icon: '✏️',
+    hp: 1000, atk: 30, range: 999, speed: MOVE_SPEED * 1.2, cooldown: 500,
+    attackType: 'miaobi', desc: '每0.5秒发射往返子弹(从边界穿过目标收回)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'meme',
+    skillBlocks: [
+      {
+        action: 'shoot', projectileType: 'emoji', emoji: '✏️', speed: 10, imageKey: 'bullet_miaobi',
+        spawn: { type: 'edgeOppositeTarget', target: 'owner' },
+        options: { piercing: true, trackOwner: true, vanishOnHitTarget: true },
+        postActions: [{ type: 'switchTargetAfterShot' }]
+      }
+    ]
+  },
+  {
+    id: 'sleepy', name: '嗜睡症', color: '#9b59b6', icon: '😴',
+    hp: 1000, atk: 20, range: 350, speed: MOVE_SPEED * 1.2, cooldown: 3000,
+    attackType: 'zzz', desc: 'Z子弹三连发', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'zzz', speed: 6, burstCount: 3, burstInterval: 150 }
+    ]
+  },
+  {
+    id: 'tennis', name: '网球王子', color: '#8e44ad', icon: '🎾',
+    hp: 800, atk: 30, range: 100, speed: MOVE_SPEED, cooldown: 800,
+    attackType: 'racket', desc: '球拍反弹', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'melee', effectType: 'racket', reflectDuration: 0.5 }
+    ]
+  },
+  {
+    id: 'boxer', name: '拳击手', color: '#e67e22', icon: '🥊',
+    hp: 800, atk: 10, range: 100, speed: MOVE_SPEED, cooldown: 100,
+    attackType: 'punch', desc: '连续出拳', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'melee', effectType: 'punch' }
+    ]
+  },
+  {
+    id: 'angry', name: '愤怒青年', color: '#c0392b', icon: '🖕',
+    hp: 800, atk: 75, range: 300, speed: MOVE_SPEED * 1.2, cooldown: 2500,
+    attackType: 'finger', desc: '愤怒一指', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'emoji', emoji: '🖕', speed: 3, rotationSpeed: 0 }
+    ]
+  },
+  {
+    id: 'hiphop', name: '嘻哈酷男', color: '#1abc9c', icon: '😎',
+    hp: 900, atk: 35, range: 350, speed: MOVE_SPEED * 1.2, cooldown: 1500,
+    attackType: 'sunglasses', desc: '墨镜回旋', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'S1',
+    skillBlocks: [
+      {
+        action: 'shoot',
+        projectileType: 'returningProjectile',
+        emoji: '🕶️',
+        speed: 6,
+        rotationSpeed: 8,
+        limit: { maxActiveProjectiles: 1, key: 'hiphop_sunglasses' },
+        movement: { type: 'returnToOwner', returnTrigger: 'wall' },
+        options: { hitRadius: 15, canReflect: false }
+      }
+    ]
+  },
+  // ===== meme赛季角色 =====
+  {
+    id: 'avanti', name: '阿凡提', color: '#2E8B57', icon: '🧙',
+    hp: 1000, atk: 100, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 1000,
+    attackType: 'avanti', desc: '捕获子弹反弹攻击(每间隔最多3个)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'meme',
+    noAttack: true, // 不主动攻击
+    canCaptureProjectiles: true, captureRadius: 50, captureRateLimit: 3,
+    skillBlocks: [
+      {
+        action: 'captureProjectile',
+        capture: { radius: 50, inherit: ['appearance', 'damage'], destroyOriginal: true, rateLimit: 3 },
+        afterCapture: { type: 'rebound', target: 'nearestEnemy', speed: 8 }
+      }
+    ]
+  },
+  {
+    id: 'bayi', name: '巴依老爷', color: '#DAA520', icon: '💰',
+    hp: 1000, atk: 30, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 500,
+    attackType: 'bayi', desc: '每0.5秒丢金币(30伤害)', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'meme',
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'emoji', emoji: '💰', speed: 5, rotationSpeed: 0 }
+    ]
+  },
+  // ===== 社区赛季角色 =====
+  {
+    id: 'tree', name: '树', color: '#228B22', icon: '🌳',
+    hp: 2000, atk: 10, range: 300, speed: MOVE_SPEED, cooldown: 0,
+    attackType: 'tree', desc: '受击反弹20伤害,20%概率发射苹果(50伤害)', typeName: '近战',
+    isRanged: false, critChance: 0, season: 'community',
+    noAttack: true,
+    thornDamage: 20,
+    appleChance: 20,
+    skillBlocks: [
+      {
+        action: 'counterDamage',
+        trigger: 'onDamaged',
+        damageFlat: 20
+      },
+      {
+        action: 'chanceProjectile',
+        trigger: 'onDamaged',
+        chance: 20,
+        target: 'attacker',
+        projectileType: 'emoji',
+        emoji: '🍎',
+        speed: 6,
+        damageMultiplier: 5
+      }
+    ]
+  },
+  {
+    id: 'lumberjack', name: '伐木工', color: '#8B4513', icon: '🪓',
+    hp: 800, atk: 30, range: 100, speed: MOVE_SPEED, cooldown: 1000,
+    attackType: 'lumberjack', desc: '每秒近战攻击,每6秒投掷斧头(60伤害)', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'community',
+    axeInterval: 6,
+    skillBlocks: [
+      { action: 'melee', effectType: 'axe' }
+    ]
+  },
+  {
+    id: 'spartan', name: '斯巴达', color: '#B22222', icon: '🛡️',
+    hp: 900, atk: 30, range: 100, speed: MOVE_SPEED, cooldown: 1000,
+    attackType: 'spartan', desc: '小剑近战,暴击回复100HP', typeName: '近战',
+    isRanged: false, critChance: 20, season: 'community',
+    critHeal: 100,
+    skillBlocks: [
+      { action: 'melee', effectType: 'sword' }
+    ]
+  },
+  {
+    id: 'cry', name: '你已急哭', color: '#00CED1', icon: '😭',
+    hp: 900, atk: 45, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 1000,
+    attackType: 'cry', desc: '每秒发射子弹,血量低于300时额外发射一颗', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'community',
+    lowHpThreshold: 300,
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'emoji', emoji: '💧', speed: 6, rotationSpeed: 0, imageKey: 'cry_bullet' },
+      { action: 'shoot', projectileType: 'emoji', emoji: '💧', speed: 6, rotationSpeed: 0, imageKey: 'cry_bullet', pattern: 'randomDirection', condition: { type: 'hpBelow', value: 300 } }
+    ]
+  },
+  {
+    id: 'beggar', name: '乞丐', color: '#8B4513', icon: '🧓',
+    hp: 800, atk: 30, range: 100, speed: MOVE_SPEED, cooldown: 850,
+    attackType: 'beg', desc: '乞讨碗砸人(每秒回复1%最大生命)', typeName: '近战',
+    isRanged: false, critChance: 0, season: 'community',
+    skillBlocks: [
+      { action: 'melee', effectType: 'beg' },
+      { action: 'healOverTime', trigger: { type: 'interval', interval: 1000 }, healMaxHpRatio: 0.01, text: true }
+    ]
+  },
+  {
+    id: 'king', name: '国王', color: '#FFD700', icon: '👑',
+    hp: 500, atk: 50, range: 100, speed: MOVE_SPEED, cooldown: 0,
+    attackType: 'king', desc: '召唤2士兵环绕护卫,碰撞造成50伤害', typeName: '近战',
+    isRanged: false, critChance: 0, season: 'meme',
+    width: 50, height: 30, // 长方形尺寸 5:3 比例
+    guardCount: 2, // 卫兵数量
+    guardHp: 1000, // 卫兵血量
+    guardRadius: 40, // 环绕半径
+    guardOrbitTime: 2, // 环绕一圈时间(秒)
+    skillBlocks: [
+      {
+        action: 'summonEntity',
+        trigger: 'onSpawn',
+        summonType: 'guard',
+        count: 2,
+        hp: 1000,
+        movement: { type: 'orbit', radius: 40, orbitTime: 2 },
+        collisionDamage: { damageFlat: 50, cooldown: 0.5, effectType: 'punch' }
+      }
+    ]
+  },
+  {
+    id: 'ghost', name: '鬼魂', color: '#E8E8E8', icon: '👻',
+    hp: 1000, atk: 15, range: 30, speed: 2.5, cooldown: 100,
+    attackType: 'ghost', desc: '不攻击,碰撞敌人每0.1秒造成15伤害', typeName: '近战',
+    isRanged: false, noAttack: true, critChance: 25, season: 'S1',
+    damageOnCollision: true, collisionCooldown: 0.1,
+    skillBlocks: [
+      {
+        action: 'collisionDamage',
+        target: 'enemy',
+        damageSource: 'atk',
+        cooldown: 0.1,
+        effectType: 'attackImage'
+      }
+    ]
+  },
+  {
+    id: 'undead', name: '僵尸', color: '#4B0082', icon: '💀',
+    hp: 800, atk: 30, range: 80, speed: MOVE_SPEED, cooldown: 1800,
+    attackType: 'undead', desc: '首次死亡复活40%HP,攻击力+30%', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'community',
+    reviveHpRatio: 0.4, reviveAtkBonus: 0.3,
+    skillBlocks: [
+      { action: 'melee', effectType: 'undead' }
+    ]
+  },
+  {
+    id: 'chainsaw', name: '电锯人', color: '#8B0000', icon: '🔪',
+    hp: 1000, atk: 50, range: 50, speed: 2.5, cooldown: 500,
+    attackType: 'chainsaw', desc: '每次攻击+20%伤害(加法),脱战重置', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'community',
+    comboBonus: 0.2, maxCombo: 10,
+    skillBlocks: [
+      { action: 'chainsawMelee' }
+    ]
+  },
+  {
+    id: 'hattrick', name: '帽子戏法', color: '#9B59B6', icon: '🎩',
+    hp: 1000, atk: 30, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 3000,
+    attackType: 'hattrick', desc: '每3秒朝6个方向投射帽子', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'community',
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'emoji', emoji: '🎩', speed: 6, rotationSpeed: 0, imageKey: 'hattrick_bullet', pattern: 'radial', count: 6, randomBaseAngle: true, distance: 500 }
+    ]
+  },
+  {
+    id: 'bomber', name: '炸弹大师', color: '#E74C3C', icon: '💣',
+    hp: 1000, atk: 100, range: 400, speed: MOVE_SPEED * 1.2, cooldown: 3000,
+    attackType: 'grenade', desc: '每3秒丢手榴弹,命中或停止后爆炸造成范围伤害', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'community',
+    grenadeRange: 80, // 爆炸范围
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'grenade', speed: 5, imageKey: 'bomber_bullet', explosionRange: 80 }
+    ]
+  },
+  {
+    id: 'voice', name: '说唱歌手', color: '#3498DB', icon: '🎤',
+    hp: 800, atk: 50, range: 50, speed: MOVE_SPEED, cooldown: 1000,
+    attackType: 'voice', desc: '每秒产生声波,每6秒发射麦克风', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'community',
+    voiceRange: 50,  // 声波范围
+    micInterval: 6000, // 麦克风发射间隔(ms)
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'emoji', emoji: '🎤', speed: 6, rotationSpeed: 0, imageKey: 'voice_bullet' }
+    ]
+  },
+  {
+    id: 'boss', name: '老大', color: '#6B3A1E', icon: '🧔',
+    hp: 2000, atk: 35, range: 400, speed: MOVE_SPEED, cooldown: 10000,
+    attackType: 'boss', desc: '不会主动攻击,每10秒在身边召唤1个小弟', typeName: '远程',
+    isRanged: true, noAttack: true, critChance: 0, season: 'community',
+    skillBlocks: [
+      {
+        action: 'summonUnit',
+        trigger: { type: 'interval', interval: 10000 },
+        summonType: 'henchman',
+        count: 1,
+        position: 'nearSelf',
+        spawnRadius: 55,
+        inheritFaction: true,
+        bindSummoner: true,
+        hpFromSummonerMaxRate: 0.1,
+        attackFromSummonerRate: 1,
+        attackMode: 'melee',
+        attackInterval: 1000,
+        speed: 2.4,
+        preventAttackSummoner: true,
+        showAttackImage: true
+      }
+    ]
+  },
+  {
+    id: 'soldier', name: '士兵', color: '#D6B15A', icon: '🪖',
+    hp: 1000, atk: 10, range: 400, speed: MOVE_SPEED, cooldown: 2000,
+    attackType: 'soldier', desc: '远程连发20发子弹,打空后换弹2秒', typeName: '远程',
+    isRanged: true, noAttack: true, critChance: 40, season: 'community',
+    skillBlocks: [
+      {
+        action: 'magazineBurstShoot',
+        magazineSize: 20,
+        shotInterval: 100,
+        reloadDuration: 2000,
+        projectileType: 'emoji',
+        emoji: '●',
+        speed: 8,
+        imageKey: 'soldier_bullet',
+        options: { imgSize: { w: 20, h: 10 }, hitRadius: 10, baseRotation: -Math.PI / 2 },
+        attackImageDuration: 0.3
+      }
+    ]
+  },
+
+  {
+    id: 'giantzombie', name: '巨人丧尸', color: '#355E3B', icon: '🧟',
+    hp: 1000, atk: 150, range: 150, speed: MOVE_SPEED, cooldown: 5000,
+    attackType: 'giantzombie', desc: '每秒回复2%生命,击杀敌人后在敌人位置召唤同阵营丧尸', typeName: '近战',
+    isRanged: false, critChance: 30, season: 'community',
+    width: 60, height: 120,  // 1:2比例（高大巨人）
+    skillBlocks: [
+      { action: 'healOverTime', trigger: { type: 'interval', interval: 1000 }, healMaxHpRatio: 0.02, text: true },
+      { action: 'melee', effectType: 'undead' },
+      { action: 'summonOnKill', summonType: 'undead', count: 1, position: 'killedTarget', inheritFaction: true, bindSummoner: true, copySummonedType: true, preventAttackSummoner: true }
+    ]
+  },
+
+  {
+    id: 'yellowhat', name: '黄帽', color: '#F1C40F', icon: '🟡',
+    hp: 1000, atk: 30, range: 400, speed: MOVE_SPEED, cooldown: 1000,
+    attackType: 'yellowhat', desc: '远程攻击,伤害按1倍/1.5倍/2倍循环', typeName: '远程',
+    isRanged: true, critChance: 50, season: 'community',
+    skillBlocks: [
+      { action: 'damageMultiplierCycle', multipliers: [1, 1.5, 2], loop: true },
+      { action: 'shoot', projectileType: 'emoji', emoji: '🟡', speed: 7, rotationSpeed: 0, imageKey: 'yellowhat_bullet' }
+    ]
+  },
+  {
+    id: 'dry', name: 'dry', color: '#7F8C8D', icon: '💧',
+    hp: 500, atk: 50, range: 150, speed: MOVE_SPEED, cooldown: 1500,
+    attackType: 'dry', desc: '近战攻击,首次死亡后复活,复活后生命上限变为2/5', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'community',
+    skillBlocks: [
+      { action: 'reviveOnDeath', trigger: { type: 'onDeath' }, maxTimes: 1, maxHpRatio: 0.4, hpRatio: 1, switchIdleImage: true, revivedIdleImageKey: 'dry_revived_idle' },
+      { action: 'melee', effectType: 'dry' }
+    ]
+  },
+  {
+    id: 'butcher', name: '虚荣屠夫', color: '#8B0000', icon: '🔪',
+    hp: 1000, atk: 30, range: 350, speed: MOVE_SPEED * 1.2, cooldown: 1000,
+    attackType: 'butcher', desc: '每1秒丢穿透菜刀', typeName: '远程',
+    isRanged: true, critChance: 25, season: 'community',
+    width: 40, height: 20, // 2:1比例
+    skillBlocks: [
+      { action: 'shoot', projectileType: 'emoji', emoji: '🔪', speed: 7, rotationSpeed: 0, imageKey: 'butcher_bullet', options: { piercing: true } }
+    ]
+  },
+  // 暴怒者 - 首次受伤后10秒自爆（不主动攻击）
+  {
+    id: 'rager', name: '暴怒者', color: '#FF4500', icon: '💥',
+    hp: 1000, atk: 1000, range: 50, speed: 2, cooldown: 500,
+    attackType: 'punch', desc: '首次受伤10秒后自爆，攻击距离50，自爆范围200', typeName: '近战',
+    isRanged: false, critChance: 0, season: 'S1',
+    noAttack: true, // 不主动攻击
+    skillBlocks: [
+      // 首次受伤触发自爆链
+      {
+        key: 'rager_self_explode',
+        trigger: { type: 'onDamaged', once: true },
+        actions: [
+          { action: 'wait', duration: 10 },
+          { action: 'explosion', damage: 1000, range: 200 },
+          { action: 'selfDestroy' }
+        ]
+      }
+    ]
+  },
+  // S2赛季
+  {
+    id: 'king_beggar', name: '国王', color: '#FFD700', icon: '👑',
+    hp: 1000, atk: 50, range: 200, speed: MOVE_SPEED, cooldown: 2000,
+    attackType: 'holySword', desc: '召唤圣剑从天而降造成3倍伤害。生命首次低于50%时面具脱落，切换为拳头攻击', typeName: '近战',
+    isRanged: false, critChance: 0, season: 'S2',
+    width: 40, height: 40, // S2角色图片统一按1:1比例显示，并与普通角色默认尺寸统一
+    // S2通用机制：生命首次低于50%时触发面具脱落/形态切换。
+    // 后续S2角色只需要配置自己的 s2MaskDrop.actions，不需要再写专属检测逻辑。
+    s2MaskDrop: {
+      thresholdPercent: 50,
+      actions: [
+        { action: 'spawnEffect', effectType: 'maskDrop', target: 'self' },
+        { action: 'switchImage', imageKey: 'king_beggar_bare' },
+        { action: 'setName', name: '乞丐' },
+        { action: 'switchSkillBlocks', disable: ['king_holy_sword'], enable: ['punch_combo'] },
+        { action: 'setProperty', property: 'speed', value: 2.4, mode: 'set' },
+        { action: 'setProperty', property: 'range', value: 0.5, mode: 'multiply' }
+      ]
+    },
+    skillBlocks: [
+      // 圣剑攻击（面具脱落前）
+      {
+        key: 'king_holy_sword',
+        trigger: { type: 'interval', interval: 2000 },
+        actions: [
+          { action: 'spawnEffect', effectType: 'holySword', target: 'nearestEnemy', offset: { x: 0, y: -80 }, duration: 0.3 },
+          { action: 'wait', duration: 0.3 },
+          { action: 'damage', multiplier: 3 }
+        ]
+      },
+      // 拳头连击（面具脱落后）
+      {
+        key: 'punch_combo',
+        trigger: { type: 'interval', interval: 500 },
+        disabled: true,  // 初始禁用，面具脱落后启用
+        actions: [
+          { action: 'spawnEffect', effectType: 'kingBeggarPunch', target: 'nearestEnemy', duration: 0.2 },
+          { action: 'wait', duration: 0.1 },
+          { action: 'damage', multiplier: 1 },
+          { action: 'heal', multiplier: 0.5, target: 'self' }
+        ]
+      }
+    ]
+  },
+
+  {
+    id: 'saint_gambler', name: '圣女', color: '#F8D7FF', icon: '✝️',
+    hp: 1000, atk: 30, range: 420, speed: MOVE_SPEED, cooldown: 2000,
+    attackType: 'saintGambler', desc: '圣女阶段每2秒发射三发分散子弹。生命低于50%时面具脱落，切换为赌徒，掷骰后按点数连续发牌', typeName: '远程',
+    isRanged: true, critChance: 0, season: 'S2',
+    width: 40, height: 40, // S2角色图片统一按1:1比例显示，并与普通角色默认尺寸统一
+    s2MaskDrop: {
+      thresholdPercent: 50,
+      actions: [
+        { action: 'spawnEffect', effectType: 'maskDrop', target: 'self' },
+        { action: 'switchImage', imageKey: 'saint_gambler_bare' },
+        { action: 'setName', name: '赌徒' },
+        { action: 'switchSkillBlocks', disable: ['saint_spread_shot'], enable: ['gambler_dice_cards'] }
+      ]
+    },
+    skillBlocks: [
+      {
+        key: 'saint_spread_shot',
+        action: 'shoot',
+        projectileType: 'emoji',
+        emoji: '✦',
+        speed: 7,
+        count: 3,
+        spread: Math.PI / 6,
+        damageMultiplier: 1,
+        imageKey: 'saint_gambler_bullet',
+        // 圣光子弹按 2:1 图片比例绘制，适配横向圣光素材
+        options: { imgSize: { w: 32, h: 16 }, hitRadius: 11, baseRotation: Math.PI / 2 },
+        attackImageDuration: 0.3
+      },
+      {
+        key: 'gambler_dice_cards',
+        action: 'diceBurstShoot',
+        disabled: true,
+        trigger: { type: 'interval', interval: 3000 },
+        diceMin: 1,
+        diceMax: 6,
+        diceShowDelay: 200,
+        shotInterval: 100,
+        projectileType: 'emoji',
+        emoji: '🃏',
+        speed: 8,
+        damageMultiplier: 2,
+        imageKey: 'saint_gambler_card',
+        // 卡牌额外偏转 90 度，适配卡牌素材方向
+        options: { imgSize: { w: 24, h: 32 }, hitRadius: 12, baseRotation: 0 },
+        attackImageDuration: 0.3
+      }
+    ]
+  },
+  {
+    id: 'judge_prisoner', name: '法官', color: '#C9B37E', icon: '⚖️',
+    hp: 1000, atk: 20, range: 400, speed: MOVE_SPEED, cooldown: 5000,
+    attackType: 'judgePrisoner', desc: '法官阶段每5秒控制目标并降下牢笼，随后连续射击。生命低于50%时面具脱落，切换为囚徒，进入近战模式，用锁链拉近敌人并造成高额伤害', typeName: '远程',
+    isRanged: true, critChance: 0, season: 'S2',
+    noAttack: true,
+    releaseAtMs: 1777824000000, // 2026-05-04 00:00:00 +08:00
+    unlockByAd: true,
+    unlockDesc: '法官技能为牢笼/锁链，5月4日之后全服会自动解锁“法官”，大家也可以通过观看激励广告提前解锁体验。',
+    width: 40, height: 40, // S2角色图片统一按1:1比例显示，并与普通角色默认尺寸统一
+    s2MaskDrop: {
+      thresholdPercent: 50,
+      actions: [
+        { action: 'spawnEffect', effectType: 'maskDrop', target: 'self' },
+        { action: 'switchImage', imageKey: 'judge_prisoner_bare' },
+        { action: 'setName', name: '囚徒' },
+        { action: 'switchSkillBlocks', disable: ['judge_sentence'], enable: ['prisoner_chain_pull'] },
+        // 囚徒二阶段保持近战模式，但攻击距离不再被缩短，沿用法官的400射程。
+        { action: 'setProperty', property: 'noAttack', value: false, mode: 'set' },
+        { action: 'setProperty', property: 'isRanged', value: false, mode: 'set' },
+        { action: 'setProperty', property: 'range', value: 0.75, mode: 'multiply' },
+        // 囚徒攻击间隔按一阶段 5000ms 的 40% 计算，结果仍为 2000ms。
+        { action: 'setProperty', property: 'cooldown', value: 0.4, mode: 'multiply' },
+        { action: 'setProperty', property: 'speed', value: MOVE_SPEED * 0.5, mode: 'set' },
+        // 囚徒是高射程近战，进入攻击范围后不要绕圈横移，避免近战追击方打不到。
+        { action: 'setProperty', property: 'holdPositionInRange', value: true, mode: 'set' }
+      ]
+    },
+    skillBlocks: [
+      {
+        key: 'judge_sentence',
+        trigger: { type: 'interval', interval: 5000 },
+        actions: [
+          { action: 'spawnEffect', effectType: 'cage', target: 'nearestEnemy', imageKey: 'judge_prisoner_cage', duration: 0.65 },
+          { action: 'applyStatus', status: 'stun', target: 'nearestEnemy', duration: 1 },
+          { action: 'wait', duration: 0.18 },
+          {
+            action: 'shoot',
+            target: { type: 'nearestEnemy' },
+            projectileType: 'emoji',
+            emoji: '⚖️',
+            speed: 8,
+            imageKey: 'judge_prisoner_bullet',
+            damageMultiplier: 1,
+            burstCount: 5,
+            burstInterval: 100,
+            count: 1,
+            predictFactor: 0,
+            lockInitialTarget: true,
+            trackTargetEntity: true,
+            options: { imgSize: { w: 22, h: 22 }, hitRadius: 11 },
+            attackImageDuration: 0.3
+          }
+        ]
+      },
+      {
+        key: 'prisoner_chain_pull',
+        action: 'melee',
+        disabled: true,
+        trigger: { type: 'interval', interval: 2000 },
+        target: { type: 'nearestEnemy' },
+        damageMultiplier: 5,
+        effectType: 'chain',
+        onHit: { type: 'pullToOwner', pullOffset: 36, effectDuration: 0.45, slowPercent: 99, slowDuration: 0.5 },
+        attackImageDuration: 0.35
+      }
+    ]
+  },
+
+  {
+    id: 'doctor_patient', name: '医生', color: '#BFEFFF', icon: '💉',
+    hp: 1000, atk: 25, range: 300, speed: MOVE_SPEED, cooldown: 1000,
+    attackType: 'doctorPatient', desc: '医生阶段每1秒治疗范围内友军。生命低于50%时面具脱落，切换为病人，远程发射中毒药剂瓶', typeName: '近战',
+    isRanged: false, critChance: 0, season: 'S2',
+    noAttack: true,
+    width: 40, height: 40, // S2角色图片统一按1:1比例显示，并与普通角色默认尺寸统一
+    s2MaskDrop: {
+      thresholdPercent: 50,
+      actions: [
+        { action: 'spawnEffect', effectType: 'maskDrop', target: 'self' },
+        { action: 'switchImage', imageKey: 'doctor_patient_bare' },
+        { action: 'setName', name: '病人' },
+        { action: 'switchSkillBlocks', disable: ['doctor_heal_allies'], enable: ['patient_poison_bottle'] },
+        { action: 'setProperty', property: 'isRanged', value: true, mode: 'set' },
+        { action: 'setProperty', property: 'range', value: 1.5, mode: 'multiply' },
+        { action: 'setProperty', property: 'cooldown', value: 1000, mode: 'set' }
+      ]
+    },
+    skillBlocks: [
+      {
+        key: 'doctor_heal_allies',
+        action: 'melee',
+        trigger: { type: 'interval', interval: 1000 },
+        target: { type: 'allAlliesInRange', includeSelf: true },
+        effectType: 'syringe',
+        effectImageKey: 'doctor_patient_attack',
+        effectOptions: { baseRotation: Math.PI },
+        onHit: { type: 'heal', multiplier: 1 },
+        sound: 'heal',
+        attackImageDuration: 0.3
+      },
+      {
+        key: 'patient_poison_bottle',
+        action: 'shoot',
+        disabled: true,
+        trigger: { type: 'interval', interval: 1000 },
+        projectileType: 'emoji',
+        emoji: '🧪',
+        speed: 7,
+        damageFlat: 1,
+        imageKey: 'doctor_patient_bottle',
+        options: { imgSize: { w: 24, h: 28 }, hitRadius: 12, baseRotation: Math.PI },
+        onHit: { type: 'poison', totalDamageMultiplier: 2, duration: 10, tickInterval: 1 },
+        attackImageDuration: 0.3
+      }
+    ]
+  },
+
+
+  {
+    id: 'singer_mute', name: '歌姬', color: '#C77DFF', icon: '🎤',
+    hp: 1000, atk: 30, range: 420, speed: MOVE_SPEED, cooldown: 2000,
+    attackType: 'singerMute', desc: '歌姬阶段每2秒发射1枚会自动追踪的歌声子弹。生命低于50%时面具脱落，切换为哑女，每5秒在自身位置召唤歌姬虚影', typeName: '远程',
+    isRanged: true, critChance: 0, season: 'S2',
+    noAttack: true,
+    releaseAtMs: 1777910400000, // 2026-05-05 00:00:00 +08:00
+    unlockByAd: true,
+    unlockDesc: '歌姬技能为追踪歌声/虚影召唤，5月5日之后全服会自动解锁“歌姬”，大家也可以通过观看激励广告提前解锁体验。',
+    width: 40, height: 40,
+    s2MaskDrop: {
+      thresholdPercent: 50,
+      actions: [
+        { action: 'spawnEffect', effectType: 'maskDrop', target: 'self' },
+        { action: 'switchImage', imageKey: 'singer_mute_bare' },
+        { action: 'setName', name: '哑女' },
+        { action: 'switchSkillBlocks', disable: ['singer_homing_song'], enable: ['mute_summon_shadow'] },
+        { action: 'setProperty', property: 'noAttack', value: true, mode: 'set' }
+      ]
+    },
+    skillBlocks: [
+      {
+        key: 'singer_homing_song',
+        action: 'shoot',
+        trigger: { type: 'interval', interval: 2000 },
+        projectileType: 'emoji',
+        emoji: '♪',
+        speed: 5,
+        damageMultiplier: 1,
+        target: { type: 'nearestEnemy' },
+        requireTargetInRange: true,
+        predictFactor: 0,
+        trackTargetEntity: true,
+        imageKey: 'singer_mute_bullet',
+        options: { imgSize: { w: 32, h: 16 }, hitRadius: 12, baseRotation: -Math.PI / 2 },
+        attackImageDuration: 0.3
+      },
+      {
+        key: 'mute_summon_shadow',
+        action: 'summonUnit',
+        disabled: true,
+        trigger: { type: 'interval', interval: 5000 },
+        summonType: 'singer_shadow',
+        count: 1,
+        spawnRadius: 12,
+        hpFromSummonerMaxRate: 0.5,
+        attackFromSummonerRate: 1,
+        inheritFaction: true,
+        bindSummoner: true,
+        showAttackImage: false
+      }
+    ]
+  },
+
+  {
+    id: 'jotaro', name: '空条承太郎', color: '#1E3A5F', icon: '🕶',
+    hp: 1000, atk: 50, range: 100, speed: 2, cooldown: 500,
+    attackType: 'punch', desc: '替身白金之星近战攻击', typeName: '近战',
+    isRanged: false, critChance: 50, season: 'hidden',
+    hasStand: true,
+    noAttack: true, // 本体不攻击，由替身攻击
+    standImage: 'jotaro_stand', // 替身图片ID
+    standMode: 'shared', // 生命值共享
+    standType: 'active', // 主动型替身
+    skillBlocks: [
+      {
+        action: 'summonStand', trigger: 'onSpawn',
+        standImage: 'jotaro_stand', standMode: 'shared', standType: 'active',
+        followOwner: true, bindToOwner: true, attackMode: 'auto'
+      },
+      {
+        action: 'timeStop', trigger: 'timer',
+        interval: 12, soundDelay: 3, range: 200, duration: 1,
+        color: '#9b59b6', sound: 'jotaro_timestop'
+      }
+    ]
+  },
+  {
+    id: 'dio', name: '迪奥布兰度', color: '#FFD700', icon: '🌟',
+    hp: 1000, atk: 50, range: 150, speed: 2, cooldown: 500,
+    attackType: 'punch', desc: '替身世界近战攻击', typeName: '近战',
+    isRanged: false, critChance: 25, season: 'hidden',
+    hasStand: true,
+    noAttack: true, // 本体不攻击，由替身攻击
+    standImage: 'dio_stand', // 替身图片ID
+    standMode: 'shared', // 生命值共享
+    standType: 'active', // 主动型替身
+    skillBlocks: [
+      {
+        action: 'summonStand', trigger: 'onSpawn',
+        standImage: 'dio_stand', standMode: 'shared', standType: 'active',
+        followOwner: true, bindToOwner: true, attackMode: 'auto'
+      },
+      {
+        action: 'timeStop', trigger: 'timer',
+        interval: 10, soundDelay: 3, range: 200, duration: 1,
+        color: '#f1c40f', sound: 'dio_timestop'
+      }
+    ]
+  }
+
+];
+
+// ============ 角色排序配置（基于权重） ============
+// 赛季权重：决定赛季分组显示顺序（数值越大越靠前）
+var SEASON_WEIGHTS = {
+  'S2': 100,      // S2赛季（最高优先级）
+  'S1': 90,       // S1赛季（仅次于S2）
+  'meme': 60,     // meme赛季
+  'community': 40, // 社区赛季
+  'custom': 20,   // 自制角色（最低优先级）
+  'hidden': 0     // 隐藏赛季（不显示）
+};
+
+// 角色权重：调整赛季内的显示顺序（纯小数0-1，数值越大越靠前）
+// 只需要为需要调整顺序的角色设置，默认为0
+// 最终权重 = 赛季权重 + 角色权重（如 S1角色: 80 + 0.99 = 80.99）
+var CHAR_WEIGHTS = {
+  // ===== 全局置顶 =====
+  // 这里允许使用大于1的权重，用来跨赛季置顶；后续角色仍按赛季权重正常排序。
+  'singer_mute': 260,  // 第1：歌姬(哑女)
+  'judge_prisoner': 200, // 法官(囚徒)
+  'rager': 198,         // 暴怒者置顶
+  'rugby': 197,         // 野蛮橄榄球置顶
+
+  // ===== S2赛季 =====
+  'king_beggar': 0.50,  // 国王(乞丐)
+  'saint_gambler': 0.40, // 圣女(赌徒) - 移到国王下方
+  'doctor_patient': 0.35, // 医生(病人) - 移到圣女下方
+  // ===== S1赛季 =====
+  'traffic': 0.40,      // 交通指挥
+  'ghost': 0.30,        // 鬼魂
+  'hiphop': 0.20,       // 嘻哈酷男
+  // 其他S1角色默认0，按定义顺序
+  // ===== meme赛季 =====
+  'king': 0.50,         // 国王 - 新角色优先
+  'bayi': 0.40,         // 巴依老爷
+  'avanti': 0.30,       // 阿凡提
+  'miaobi': 0.20,       // 妙笔233娘
+  // ===== community赛季 =====
+  'giantzombie': 0.95,  // 巨人丧尸 - 最优先
+  'soldier': 0.90,      // 士兵 - 新角色优先
+  'yellowhat': 0.80,    // 黄帽 - 新角色优先
+  'dry': 0.70,          // dry - 新角色优先
+  'boss': 0.60,         // 老大 - 新角色优先
+  'butcher': 0.50,      // 虚荣屠夫
+  'voice': 0.40,        // 说唱歌手
+  'bomber': 0.30,       // 炸弹大师
+  'hattrick': 0.20,     // 帽子戏法
+  'chainsaw': 0.10,     // 电锯人
+  'undead': 0.05,       // 僵尸
+  'beggar': 0.04,       // 乞丐
+  'cry': 0.03,          // 你已急哭
+  'spartan': 0.02,      // 斯巴达
+  'lumberjack': 0.01,   // 伐木工
+  'tree': 0.00,         // 树
+};
+
+// 获取角色排序权重
+function getCharSortWeight(charType) {
+  if (!charType) return 0;
+  var season = charType.season || 'custom';
+  // 隐藏赛季返回-1，确保排在最后且不显示
+  if (season === 'hidden') return -1;
+  var seasonWeight = SEASON_WEIGHTS[season] || 0;
+  var charWeight = CHAR_WEIGHTS[charType.id] || 0;
+  // 组合权重：赛季权重 + 角色权重的小数部分
+  // 例如：S1赛季(80) + 角色权重(0.50) = 80.50
+  return seasonWeight + charWeight;
+}
+
+// 根据权重排序 CHAR_TYPES
+CHAR_TYPES.sort(function(a, b) {
+  var weightA = getCharSortWeight(a);
+  var weightB = getCharSortWeight(b);
+  // 按权重降序排列（数值大的排前面）
+  if (weightA !== weightB) return weightB - weightA;
+  // 权重相同时，保持原有定义顺序
+  return 0;
+});
+
+
+// ============ 角色现实时间解锁/广告提前解锁 ============
+var CHAR_EARLY_UNLOCK_STORAGE_KEY = 'polo_char_early_unlocks_v1';
+
+function getEarlyUnlockedCharMap() {
+  try {
+    return JSON.parse(localStorage.getItem(CHAR_EARLY_UNLOCK_STORAGE_KEY) || '{}') || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveEarlyUnlockedCharMap(map) {
+  try {
+    localStorage.setItem(CHAR_EARLY_UNLOCK_STORAGE_KEY, JSON.stringify(map || {}));
+  } catch (e) {}
+}
+
+function getCharReleaseTimeMs(charType) {
+  if (!charType) return 0;
+  if (typeof charType.releaseAtMs === 'number' && isFinite(charType.releaseAtMs)) return charType.releaseAtMs;
+  if (charType.releaseAt) {
+    var parsed = new Date(charType.releaseAt).getTime();
+    if (parsed && !isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function isCharTimeUnlocked(charType) {
+  var unlockTime = getCharReleaseTimeMs(charType);
+  if (!unlockTime) return true;
+  return Date.now() >= unlockTime;
+}
+
+function isCharEarlyUnlocked(charType) {
+  if (!charType || !charType.id) return false;
+  var map = getEarlyUnlockedCharMap();
+  return !!map[charType.id];
+}
+
+function isCharUnlocked(charType) {
+  if (!charType) return true;
+  return isCharTimeUnlocked(charType) || isCharEarlyUnlocked(charType);
+}
+
+function unlockCharEarly(charType) {
+  if (!charType || !charType.id) return false;
+  var map = getEarlyUnlockedCharMap();
+  map[charType.id] = Date.now();
+  saveEarlyUnlockedCharMap(map);
+  return true;
+}
+
+function getCharUnlockText(charType) {
+  var unlockTime = getCharReleaseTimeMs(charType);
+  if (!unlockTime) return '';
+  var d = new Date(unlockTime);
+  if (isNaN(d.getTime())) return '';
+  return (d.getMonth() + 1) + '月' + d.getDate() + '日0点';
+}
+
+// ============ 召唤物类型定义（不显示在角色列表） ============
+var SUMMON_TYPES = {
+  guard: {
+    id: 'guard', name: '士兵', color: '#C0C0C0', icon: '🗡️',
+    hp: 1000, atk: 50, range: 30, speed: 0, cooldown: 0,
+    attackType: 'guard', typeName: '护卫',
+    isRanged: false, critChance: 0
+    // 士兵不设置 width/height，保持默认正方形
+  },
+  henchman: {
+    id: 'henchman', name: '小弟', color: '#8D6E63', icon: '🧍',
+    hp: 200, atk: 35, range: 70, speed: 2.4, cooldown: 1000,
+    attackType: 'punch', typeName: '召唤物',
+    isRanged: false, critChance: 0
+  },
+  singer_shadow: {
+    id: 'singer_shadow', name: '歌姬虚影', color: '#D9B3FF', icon: '🎶',
+    hp: 500, atk: 30, range: 420, speed: 0, cooldown: 2000,
+    attackType: 'singerShadow', typeName: '召唤物',
+    isRanged: true, critChance: 0, noAttack: true,
+    // 固定炮台：歌姬虚影只能原地索敌/攻击，不能被远程横向走位或召唤物AI带动。
+    holdStill: true, holdPositionAlways: true, holdPositionInRange: true,
+    width: 40, height: 40,
+    skillBlocks: [
+      {
+        key: 'singer_shadow_homing_song',
+        action: 'shoot',
+        trigger: { type: 'interval', interval: 2000 },
+        projectileType: 'emoji',
+        emoji: '♪',
+        speed: 5,
+        damageMultiplier: 1,
+        target: { type: 'nearestEnemy' },
+        requireTargetInRange: true,
+        predictFactor: 0,
+        trackTargetEntity: true,
+        imageKey: 'singer_mute_bullet',
+        options: { imgSize: { w: 32, h: 16 }, hitRadius: 12, baseRotation: -Math.PI / 2 },
+        attackImageDuration: 0.3
+      }
+    ]
+  }
+};
+
+// ============ 全局状态 ============
+var selectedType = null;
+var characters = [];
+var aliveCharacters = []; // 存活角色缓存（性能优化）
+var projectiles = [];
+var effects = [];
+var topEffects = []; // 上层特效（绘制在角色上面）
+var floatingTexts = [];
+var paused = false;
+var lastTime = 0;
+var charIdCounter = 0;
+var pendingShots = []; // 待发射子弹队列（替代setTimeout）
+var frameCount = 0; // 帧计数器，用于性能优化
+var currentGameMode = 'single'; // 'single' / 'faction' / 'classic' / 'pve' / 'pvp' / 'survival'
+
+// 判断当前是否为阵营制战斗模式（阵营/人机/异步对战）
+function isTeamBattleMode() {
+  return currentGameMode === 'faction' || currentGameMode === 'pve' || currentGameMode === 'pvp' || currentGameMode === 'survival';
+}
+var showCharNumber = true; // 是否显示角色序号，默认显示
+
+// 重置游戏状态（开始新对局）
+function resetGame() {
+  characters = [];
+  aliveCharacters = [];
+  projectiles = [];
+  effects = [];
+  topEffects = [];
+  floatingTexts = [];
+  pendingShots = [];
+  selectedType = null;
+  paused = false;
+  lastTime = 0;
+  charIdCounter = 0;
+  frameCount = 0;
+  // 重置金手指状态值
+  cheatValues.crit = 0;
+  cheatValues.lifesteal = 0;
+  cheatValues.atkBonus = 0;
+  cheatValues.hpBonus = 0;
+  cheatValues.spdBonus = 0;
+  pendingCheat = null;
+  // 重置金手指面板显示
+  document.querySelectorAll('#cheat-modal .cheat-value').forEach(el => {
+    el.textContent = '0';
+  });
+  // 重置所有角色属性到默认值
+  CHAR_TYPES.forEach(t => {
+    if (DEFAULT_STATS[t.id]) {
+      t.hp = DEFAULT_STATS[t.id].hp;
+      t.atk = DEFAULT_STATS[t.id].atk;
+      t.range = DEFAULT_STATS[t.id].range;
+      t.critChance = DEFAULT_STATS[t.id].critChance;
+      t.cooldown = DEFAULT_STATS[t.id].cooldown;
+    }
+  });
+  // 更新左侧角色卡片显示
+  document.querySelectorAll('.char-card').forEach(card => {
+    var typeId = card.dataset.id;
+    var type = CHAR_TYPES.find(t => t.id === typeId);
+    if (type) updateCardStats(card, type);
+  });
+  // 重置暂停按钮状态
+  btnPause.textContent = '暂停';
+  btnPause.classList.remove('active');
+  // 重置金手指按钮状态
+  btnCheat.classList.remove('active');
+  // 更新统计
+  updateStats();
+  // 取消角色选择状态
+  document.querySelectorAll('.char-card').forEach(card => card.classList.remove('selected'));
+}
+
+// 全局辅助函数：绘制圆角矩形（兼容旧版WebView，不支持ctx.roundRect）
+function drawRoundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ============ 其他全局变量 ============
+var previewPos = null; // 鼠标/触摸预览位置
+var numpadCallback = null; // 小键盘回调函数
+var cheatValues = { crit: 0, lifesteal: 0, atkBonus: 0, hpBonus: 0, spdBonus: 0 };
+var pendingCheat = null;
+var DEFAULT_STATS = {}; // 默认属性记录
+
+// DOM 元素引用（延迟初始化）
+var btnPause, btnClear, btnAuto, btnHome, btnCheat;
+var canvas, ctx, cssWidth, cssHeight, gameArea;
+var classicCanvas, classicCtx, classicWidth, classicHeight;
+var factionCanvas, factionWidth, factionHeight;
+
+// ============ 属性修改保存/加载功能 ============
+var ATTR_MODS_KEY = 'polo_attr_modifications';
+
+// 保存属性修改到localStorage
+function saveAttrModifications(mode, charId, mods) {
+  try {
+    var allMods = JSON.parse(localStorage.getItem(ATTR_MODS_KEY) || '{}');
+    if (!allMods[mode]) allMods[mode] = {};
+    allMods[mode][charId] = mods;
+    localStorage.setItem(ATTR_MODS_KEY, JSON.stringify(allMods));
+  } catch (e) {
+    console.warn('保存属性修改失败:', e);
+  }
+}
+
+// 删除属性修改
+function deleteAttrModification(mode, charId) {
+  try {
+    var allMods = JSON.parse(localStorage.getItem(ATTR_MODS_KEY) || '{}');
+    if (allMods[mode] && allMods[mode][charId]) {
+      delete allMods[mode][charId];
+      localStorage.setItem(ATTR_MODS_KEY, JSON.stringify(allMods));
+    }
+  } catch (e) {
+    console.warn('删除属性修改失败:', e);
+  }
+}
+
+// 加载所有属性修改
+function loadAttrModifications() {
+  try {
+    return JSON.parse(localStorage.getItem(ATTR_MODS_KEY) || '{}');
+  } catch (e) {
+    console.warn('加载属性修改失败:', e);
+    return {};
+  }
+}
+
+// 清空某模式的属性修改
+function clearModeAttrModifications(mode) {
+  try {
+    var allMods = JSON.parse(localStorage.getItem(ATTR_MODS_KEY) || '{}');
+    if (allMods[mode]) {
+      delete allMods[mode];
+      localStorage.setItem(ATTR_MODS_KEY, JSON.stringify(allMods));
+    }
+  } catch (e) {
+    console.warn('清空属性修改失败:', e);
+  }
+}
+
+// ============ 排位积分系统 ============
+var RANK_SCORE_KEY = 'polo_rank_score';
+var RANK_SCORE_MIN = -100;
+var RANK_SCORE_MAX = 999999;
+
+function normalizeRankScoreValue(value) {
+  var n = parseInt(value, 10);
+  if (isNaN(n)) n = 0;
+  if (n < RANK_SCORE_MIN) n = RANK_SCORE_MIN;
+  if (n > RANK_SCORE_MAX) n = RANK_SCORE_MAX;
+  return n;
+}
+
+// 排位积分（默认0）
+var rankScore = 0;
+
+// PVE难度模式（'easy' 或 'hard'）
+var pveDifficulty = 'easy';
+
+// 加载排位积分
+function loadRankScore() {
+  try {
+    var saved = localStorage.getItem(RANK_SCORE_KEY);
+    if (saved !== null) {
+      rankScore = normalizeRankScoreValue(saved);
+      // 历史异常低分/过高分读取后立即修正，避免继续上传到云端。
+      if (String(saved) !== String(rankScore)) {
+        saveRankScore();
+      }
+    } else {
+      rankScore = 0;
+    }
+  } catch (e) {
+    console.warn('加载排位积分失败:', e);
+    rankScore = 0;
+  }
+}
+
+// 保存排位积分
+function saveRankScore() {
+  try {
+    rankScore = normalizeRankScoreValue(rankScore);
+    localStorage.setItem(RANK_SCORE_KEY, rankScore.toString());
+  } catch (e) {
+    console.warn('保存排位积分失败:', e);
+  }
+}
+
+// 增加排位积分
+function addRankScore(amount) {
+  rankScore = normalizeRankScoreValue(rankScore + amount);
+  saveRankScore();
+}
+
+// ============ 玩家名字系统 ============
+var PLAYER_NAME_KEY = 'polo_player_name';
+
+// 玩家名字
+var playerName = '';
+
+// 加载玩家名字
+function loadPlayerName() {
+  try {
+    var saved = localStorage.getItem(PLAYER_NAME_KEY);
+    if (saved !== null && saved.trim() !== '') {
+      playerName = saved.trim();
+    }
+  } catch (e) {
+    console.warn('加载玩家名字失败:', e);
+    playerName = '';
+  }
+}
+
+// 保存玩家名字
+function savePlayerName() {
+  try {
+    localStorage.setItem(PLAYER_NAME_KEY, playerName);
+  } catch (e) {
+    console.warn('保存玩家名字失败:', e);
+  }
+}
+
+// 检查是否已设置玩家名字
+function hasPlayerName() {
+  return playerName && playerName.trim() !== '';
+}
+
+// ============ 皮肤系统 ============
+// 皮肤数据结构：角色id -> 皮肤列表
+// 注意：使用字符串键名，实际图片在 getCharSkinImage 中解析
+var SKINS = {
+  // 啤酒大师：青春版皮肤
+  drunk: [
+    { name: '青春版', idle: 'drunk_skin2_idle', attack: 'drunk_skin2_attack', bullet: 'drunk_skin2_bullet' }
+  ]
+};
+
+// 当前选中的皮肤（角色id -> 皮肤索引）
+var currentSkins = {};
+var SKINS_KEY = 'polo_selected_skins';
+
+// 获取角色的皮肤列表
+function getSkinsForChar(charId) {
+  return SKINS[charId] || [];
+}
+
+// 获取角色当前选中的皮肤索引
+function getCurrentSkinIndex(charId) {
+  return currentSkins[charId] || 0;
+}
+
+// 设置角色皮肤
+function setCurrentSkin(charId, skinIndex) {
+  currentSkins[charId] = skinIndex;
+  saveSelectedSkins();
+}
+
+// 保存选中的皮肤到localStorage
+function saveSelectedSkins() {
+  try {
+    localStorage.setItem(SKINS_KEY, JSON.stringify(currentSkins));
+  } catch (e) {
+    console.warn('保存皮肤选择失败:', e);
+  }
+}
+
+// 加载选中的皮肤
+function loadSelectedSkins() {
+  try {
+    var saved = localStorage.getItem(SKINS_KEY);
+    if (saved) {
+      currentSkins = JSON.parse(saved);
+    }
+  } catch (e) {
+    console.warn('加载皮肤选择失败:', e);
+    currentSkins = {};
+  }
+}
+
+// 获取角色的当前皮肤图片（idle或attack）
+function getCharSkinImage(charId, imageType) {
+  var skins = getSkinsForChar(charId);
+  var skinIndex = getCurrentSkinIndex(charId);
+
+  // skinIndex=0 表示默认皮肤（不在 SKINS 数组中）
+  if (skinIndex === 0 || skins.length === 0) {
+    // 返回默认图片
+    return images[charId + '_' + imageType];
+  }
+
+  // skinIndex>=1 对应 skins 数组的索引 skinIndex-1
+  var skin = skins[skinIndex - 1];
+  if (skin && skin[imageType]) {
+    // 支持字符串键名（如 'drunk_skin2_idle'）
+    var imgKey = skin[imageType];
+    if (typeof imgKey === 'string' && images[imgKey]) {
+      return images[imgKey];
+    }
+    // 兼容旧格式（直接返回Image对象）
+    return skin[imageType];
+  }
+
+  // 皮肤没有该类型图片，返回默认
+  return images[charId + '_' + imageType];
+}

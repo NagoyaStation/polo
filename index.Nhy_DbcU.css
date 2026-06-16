@@ -1,0 +1,1 @@
+:host,:root{--van-skeleton-title-width:40%}.van-skeleton-title{background:var(--van-skeleton-paragraph-background);height:var(--van-skeleton-paragraph-height)}.van-skeleton-title--round{border-radius:var(--van-radius-max)}.van-skeleton-title{margin:0;width:40%;width:var(--van-skeleton-title-width)}.van-skeleton-title+.van-skeleton-paragraph{margin-top:20px}
